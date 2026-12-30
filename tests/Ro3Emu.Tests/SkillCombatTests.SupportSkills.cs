@@ -23,6 +23,17 @@ public sealed partial class SkillCombatTests
         Assert.True(own.CdEndTimestampMs - own.CdStartTimestampMs >= 10000, $"{own.CdEndTimestampMs - own.CdStartTimestampMs}");
     }
 
+    [ClientDataFact] // Rolling Cutter "is considered a Basic Attack": its 2 s public cooldown holds the Normal Attack's group
+    public void APublicCooldownGroupHoldsTheSkillsThatMarkIt()
+    {
+        var casting = _app.Services.GetRequiredService<SkillCastingService>();
+        Assert.Contains(15000, casting.PubCdMembers(15303));       // Rolling Cutter [15000, 15303] / [0, 2000]: the Assassin's Normal Attack
+        Assert.DoesNotContain(15303, casting.PubCdMembers(15303)); // ...not Rolling Cutter itself
+        Assert.Equal([15303], casting.PubCdMembers(15000));        // and the Normal Attack's 2 s, Rolling Cutter
+        Assert.Equal([11302], casting.PubCdMembers(14002));        // the Knight's Basic Attack holds Cleaving Slash, not Signum Crucis
+        Assert.Contains(31121, casting.PubCdMembers(31101));  // the mount skills' shared group
+    }
+
     [ClientDataFact] // "to You and one designated ally"
     public async Task HighnessHealReachesTheCasterToo()
     {
@@ -69,13 +80,13 @@ public sealed partial class SkillCombatTests
         await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1201001, TargetPos = at, Face = a.Face });
         Assert.Equal(0, (await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
         var deadline = DateTime.UtcNow + Wait;
-        while (a.SkillObjects.Count == 0 && DateTime.UtcNow < deadline) await Task.Delay(50);
-        Assert.NotEmpty(a.SkillObjects);
+        while (a.Combat.SkillObjects.Count == 0 && DateTime.UtcNow < deadline) await Task.Delay(50);
+        Assert.NotEmpty(a.Combat.SkillObjects);
         await Task.Delay(1200); // the wall's own cast has played out
         await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1221301, TargetPos = at, Face = a.Face });
         Assert.Equal(0, (await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser, r => r.Result == 0)).Result);
         deadline = DateTime.UtcNow + Wait;
-        while (a.SkillObjects.Count > 0 && DateTime.UtcNow < deadline) await Task.Delay(50);
-        Assert.Empty(a.SkillObjects);
+        while (a.Combat.SkillObjects.Count > 0 && DateTime.UtcNow < deadline) await Task.Delay(50);
+        Assert.Empty(a.Combat.SkillObjects);
     }
 }

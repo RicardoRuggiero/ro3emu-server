@@ -22,7 +22,7 @@ public sealed partial class SkillCombatTests
         await Loop.InvokeAsync(async () =>
         {
             var s = Session(name);
-            var plan = s.SeasonTalent!.Plan[s.SeasonTalent.CurPlanId];
+            var plan = s.Season.SeasonTalent!.Plan[s.Season.SeasonTalent.CurPlanId];
             foreach (var row in data.Table("SeasonTalentConfig").Values)
             {
                 long tree = GameData.Int(row, "_iTalentTreeID");
@@ -50,10 +50,32 @@ public sealed partial class SkillCombatTests
         await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1111001, TargetId = monster.Uid });
         var accepted = await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser);
         Assert.Equal(0, accepted.Result);
-        var cd = await Next(alice, CombatService.SkillCdUpdate, SkillCdNotify.Parser, x => x.Infos.Any(i => i.SkillId == 11110));
-        Assert.Equal(0, cd.Infos.Single(i => i.SkillId == 11110).SkillMode);
+        var cd = await Next(alice, CombatService.SkillCdUpdate, SkillCdNotify.Parser, x => x.Infos.Any(i => i.SkillId == 11110 && i.CdEndTimestampMs > 0));
+        // Mode 0 is told, and so are the other modes naming the same _iCdModeGroup, with the same end.
+        var told = cd.Infos.Where(i => i.SkillId == 11110 && i.CdEndTimestampMs > 0).ToArray();
+        Assert.Contains(told, i => i.SkillMode == 0);
+        Assert.Single(told.Select(i => i.CdEndTimestampMs).Distinct());
         var hit = await Next(alice, CombatService.SkillHit, SkillHitInfo.Parser, x => x.SessionId == accepted.SessionId);
         Assert.NotEqual(1111001, hit.SkillId); // the talent's mode row was cast
+    }
+
+    // Arrow Storm 1332005 (mode 0) and 1332015 (mode 1) both name _iCdModeGroup 1; its 20 s is told
+    // under both, or the auto battle asked again 4.5 s in and stood idle through ten refusals.
+    [ClientDataFact]
+    public async Task ArrowStormsCooldownIsToldUnderEveryModeSharingIt()
+    {
+        await using var alice = await InWorld("Alice");
+        await Gm("alice", "!lvl 99"); await Gm("alice", "!job 3400"); await Gm("alice", "!skillsmax");
+        var monster = await Target("alice", stationary: true);
+        // GmCastSkill skips the bow and arrow condition (86000498), which is not what this test is about.
+        await Loop.InvokeAsync(() => { monster.Hp = 1_000_000; Session("alice").GmCastSkill = 1332005; return Task.CompletedTask; });
+
+        await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1332005, TargetId = monster.Uid, TargetPos = monster.Pos });
+        Assert.Equal(0, (await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+        var cd = await Next(alice, CombatService.SkillCdUpdate, SkillCdNotify.Parser, x => x.Infos.Any(i => i.SkillId == 13320 && i.CdEndTimestampMs > 0));
+        var told = cd.Infos.Where(i => i.SkillId == 13320).ToArray();
+        Assert.Equal([0, 1], told.Select(i => i.SkillMode).Order());
+        Assert.Single(told.Select(i => i.CdEndTimestampMs).Distinct());
     }
 
     // The same for a mode row with its own cooldown (_iCdModeGroup -1): the wolf's Mount Buff 1331001 turns Arrow Smash
@@ -70,8 +92,8 @@ public sealed partial class SkillCombatTests
         await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1309901, TargetId = monster.Uid });
         var accepted = await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser);
         Assert.Equal(0, accepted.Result);
-        var cd = await Next(alice, CombatService.SkillCdUpdate, SkillCdNotify.Parser, x => x.Infos.Any(i => i.SkillId == 13099));
-        Assert.Equal(0, cd.Infos.Single(i => i.SkillId == 13099).SkillMode);
+        var cd = await Next(alice, CombatService.SkillCdUpdate, SkillCdNotify.Parser, x => x.Infos.Any(i => i.SkillId == 13099 && i.CdEndTimestampMs > 0));
+        Assert.Equal(0, cd.Infos.Single(i => i.SkillId == 13099 && i.CdEndTimestampMs > 0).SkillMode);
         var hit = await Next(alice, CombatService.SkillHit, SkillHitInfo.Parser, x => x.SessionId == accepted.SessionId);
         Assert.Equal(1309911, hit.SkillId);
     }
@@ -130,21 +152,29 @@ public sealed partial class SkillCombatTests
             && SkillHitInfo.Parser.ParseFrom(e.Body) is { SkillId: 1112101 } x && x.SessionId != proc.SessionId);
     }
 
-    [ClientDataFact]
-    public async Task DoubleCounterCastsBowlingBashOneExtraTime()
+    // "cast it one Extra time": 11127 at the Bowling Bash's level, not always at Lv. 1 (90% + 210 under a Lv. 10 cast).
+    [ClientDataTheory]
+    [InlineData(1, 1110401, 1112701)]
+    [InlineData(10, 1110410, 1112710)]
+    public async Task DoubleCounterCastsBowlingBashOneExtraTime(int level, int bash, int repeat)
     {
         await using var alice = await InWorld("Alice");
         await Gm("alice", "!lvl 99"); await Gm("alice", "!job 1200"); await Teach("alice", 11104);
+        await Loop.InvokeAsync(async () =>
+        {
+            using var held = await CharacterService.Lock(Session("alice"));
+            Session("alice").Progress!.Skills[11104] = level;
+        });
         await ChooseProfessionTalent(alice, "alice", 10102107);
         _app.Services.GetRequiredService<TalentProcs>().Roll = _ => 0;
         var monster = await Target("alice", stationary: true);
         await Loop.InvokeAsync(() => { monster.Hp = 1_000_000; return Task.CompletedTask; });
 
-        await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1110401, TargetId = monster.Uid, TargetPos = monster.Pos.Clone() });
+        await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = bash, TargetId = monster.Uid, TargetPos = monster.Pos.Clone() });
         var accepted = await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser);
         Assert.Equal(0, accepted.Result);
         await Next(alice, CombatService.SkillHit, SkillHitInfo.Parser, x => x.SessionId == accepted.SessionId);
-        var extra = await Next(alice, CombatService.SkillHit, SkillHitInfo.Parser, x => x.SkillId == 1112701);
+        var extra = await Next(alice, CombatService.SkillHit, SkillHitInfo.Parser, x => x.SkillId == repeat);
         Assert.Contains(extra.Dsts, d => d.DstID == monster.Uid && d.Damage > 0);
     }
 

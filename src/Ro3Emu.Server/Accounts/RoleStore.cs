@@ -52,6 +52,14 @@ public sealed class RoleStore(AccountStore accounts)
     public const float SpawnX = 156f;
     public const float SpawnZ = 192f;
 
+    /// <summary>
+    /// Lowest role id handed out. A role id is the player's unit uuid, and the client resolves some uuids as NPCConfig ids
+    /// first: UI_Sys_DPSFloat_ListWidgetCtrl._refreshName (and UI_Sys_DamageCount_DPSWidgetCtrl) shows
+    /// NPCConfig.GetNPCNameByID(iGuid) whenever NPCConfig has that row, so role 100001 read as NPC 100001 "Kafra Staff".
+    /// The floor sits above every NPCConfig id and below int32.MaxValue, which some role-id fields still use (inferred).
+    /// </summary>
+    public const long RoleIdFloor = 1_000_000_000;
+
     private readonly AccountStore _accounts = accounts;
     private string? _rewardRealm;
     internal string RewardRealmId => _rewardRealm ??= _accounts.ReadSync<string>(new RewardSourceReadPlan());
@@ -63,14 +71,18 @@ public sealed class RoleStore(AccountStore accounts)
         QueueFullPatience.RunAsync(() => _accounts.ReadAsync<bool>(new RewardSourceReadPlan(source)), RewardSourcePatience);
 
     public RoleItemPlanBuilder NewTransaction() => new(_accounts);
+    internal ItemGuidBlocks ItemGuids => _accounts.ItemGuids;
+    /// <summary>Stage C3: whether the role has field kills applied in memory and not written (AccountStore.Prepare refuses
+    /// any other inventory or progress write for it).</summary>
+    internal void FieldGainsDirty(long role, IEnumerable<string>? parts) => _accounts.FieldGainsDirty(role, parts);
 
-    /// <summary>Stage G: the selection of <paramref name="role"/> stages its login blobs (see AccountStore.Staging).</summary>
+    /// <summary>The selection of <paramref name="role"/> stages its login blobs (see AccountStore.Staging).</summary>
     internal void BeginLoginStaging(long role) => _accounts.BeginStaging(role);
     internal Task CommitLoginStagingAsync(long role) => _accounts.CommitStagedAsync(role);
     internal void FlushLoginStaging(long role) => _accounts.FlushStaged(role);
     internal bool IsLoginStaging(long role) => _accounts.StagedCount(role) >= 0;
 
-    /// <summary>Stage G: true when the role's blob column already holds exactly <paramref name="value"/> (a valid
+    /// <summary>True when the role's blob column already holds exactly <paramref name="value"/> (a valid
     /// snapshot column or the hash of this process's last save of it; any commit of the part invalidates both), so
     /// a transaction writing only it would change nothing. A staged column is never reported unchanged.</summary>
     internal bool BlobUnchanged(long id, string column, byte[] value)
@@ -150,6 +162,8 @@ public sealed class RoleStore(AccountStore accounts)
             id: id, now: DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
     }
 
+    internal bool IsWriterFailed => _accounts.IsWriterFailed;
+
     public void SavePosition(long id, long sceneEntry, float x, float y, float z, float face)
     {
         _accounts.WriteLegacySync<int>(new RoleIdentityWritePlan(RoleIdentityWriteKind.Position,
@@ -157,7 +171,7 @@ public sealed class RoleStore(AccountStore accounts)
     }
 
     /// <summary>
-    /// C/D 18 lazy public position: written on the writer's lazy lane against the caller's expected revision of
+    /// Lazy public position: written on the writer's lazy lane against the caller's expected revision of
     /// the position part (a CAS chain), so an overtaken capture is refused instead of overwriting a newer position.
     /// Returns false on that refusal. Never waits on the loop.
     /// </summary>
@@ -169,13 +183,18 @@ public sealed class RoleStore(AccountStore accounts)
         catch (RolePlanConflictException) { return false; }
     }
 
-    /// <summary>C/D 17 lazy blob part: the same CAS chain as the position, on the column's own revision part.</summary>
+    /// <summary>Lazy blob part: the same CAS chain as the position, on the column's own revision part. Like a
+    /// synchronous save it writes the committed bytes through to the session snapshot when it was the part's only
+    /// commit meanwhile, so the next transaction that reads the part (a kill reads wild_afk) is not a loop read.</summary>
     public async Task<bool> SaveBlobLazyAsync(long id, long epoch, long expectedRevision, string column, byte[] value)
     {
         var plan = new RoleBlobWritePlan(id, column, value);
         plan.Expect([new RoleRevisionVector(id, epoch, false, new Dictionary<string, long> { [column] = expectedRevision })]);
-        try { await _accounts.WriteLazyAsync<int>(plan); return true; }
+        var save = _accounts.Snapshots.BeginSave(id, column);
+        bool committed = false;
+        try { await _accounts.WriteLazyAsync<int>(plan); committed = true; return true; }
         catch (RolePlanConflictException) { return false; }
+        finally { _accounts.Snapshots.EndSave(id, column, save, value, committed); }
     }
 
     /// <summary>Commit every entrant's outside position in one transaction before any private handoff.</summary>
@@ -210,8 +229,22 @@ public sealed class RoleStore(AccountStore accounts)
     public void SaveEmojiPlay(long id, byte[] value) => SaveBlob(id, "emoji_play", value);
     public byte[]? LoadAchievements(long id) => LoadBlob(id, "achievements");
     public void SaveAchievements(long id, byte[] value, RoleItemPlanBuilder? transaction = null) => SaveBlob(id, "achievements", value, transaction);
+    /// <summary>Achievement progress committed by the writer while the caller awaits it; the game loop does not wait.</summary>
+    internal async Task SaveAchievementsAsync(long id, byte[] value)
+    {
+        var builder = NewTransaction();
+        builder.RoleBlob(id, "achievements", value);
+        await CommitAsync(builder, "achievement/progress");
+    }
     public byte[]? LoadAchievementRuntime(long id) => LoadBlob(id, "achievement_runtime");
     public void SaveAchievementRuntime(long id, byte[] value) => SaveBlob(id, "achievement_runtime", value);
+    /// <summary>The achievement runtime written without the loop waiting on SQLite.</summary>
+    internal async Task SaveAchievementRuntimeAsync(long id, byte[] value)
+    {
+        var builder = NewTransaction();
+        builder.RoleBlob(id, "achievement_runtime", value);
+        await CommitAsync(builder, "achievement/runtime");
+    }
     public byte[]? LoadAdventureGroup(long id) => LoadBlob(id, "adventure_group");
     public void SaveAdventureGroup(long id, byte[] value, RoleItemPlanBuilder? transaction = null) => SaveBlob(id, "adventure_group", value, transaction);
 
@@ -246,7 +279,9 @@ public sealed class RoleStore(AccountStore accounts)
     public void SaveTimedActivity(long id, byte[] state, RoleItemPlanBuilder? transaction = null) => SaveBlob(id, "timed_activity", state, transaction);
 
     public byte[]? LoadWildAfk(long id) => LoadBlob(id, "wild_afk");
-    public void SaveWildAfk(long id, byte[] state) => SaveBlob(id, "wild_afk", state);
+    /// <summary>A wild AFK barrier: always written, as <see cref="SaveSettings"/>. A lazy write of the part may be queued or in
+    /// flight, and the snapshot the unchanged-save checks compare against cannot see it.</summary>
+    public void SaveWildAfk(long id, byte[] state) => SaveBlob(id, "wild_afk", state, force: true);
 
     public void SaveDaily(long id, byte[] daily) => SaveBlob(id, "daily", daily);
 
@@ -355,6 +390,10 @@ public sealed class RoleStore(AccountStore accounts)
     public Dictionary<long, byte[]> LoadTowerFirstPasses(long min, long max)
         => _accounts.ReadSync<Dictionary<long, byte[]>>(new TowerFirstPassReadPlan(min, max));
 
+    /// <summary>The same read off the loop: the 32807 query comes on every scene entry.</summary>
+    public Task<Dictionary<long, byte[]>> LoadTowerFirstPassesAsync(long min, long max)
+        => _accounts.ReadAsync<Dictionary<long, byte[]>>(new TowerFirstPassReadPlan(min, max));
+
     public byte[]? LoadSeasonTalent(long id) => LoadBlob(id, "season_talent");
 
     public byte[]? LoadSeasonPage(long id) => LoadBlob(id, "season_page");
@@ -398,7 +437,15 @@ public sealed class RoleStore(AccountStore accounts)
     public byte[]? LoadGrowthClass(long id) => LoadBlob(id, "growth_class");
     public void SaveGrowthClass(long id, byte[] value, RoleItemPlanBuilder? transaction = null) => SaveBlob(id, "growth_class", value, transaction);
     public byte[]? LoadFirstHeart(long id) => LoadBlob(id, "first_heart");
-    public void SaveFirstHeart(long id, byte[] value, RoleItemPlanBuilder? transaction = null) => SaveBlob(id, "first_heart", value, transaction);
+    /// <summary>Within a claim's transaction only; a standalone save goes through <see cref="SaveFirstHeartAsync"/>.</summary>
+    public void SaveFirstHeart(long id, byte[] value, RoleItemPlanBuilder transaction) => SaveBlob(id, "first_heart", value, transaction);
+    /// <summary>First Heart's state written without the loop waiting on it; <paramref name="publish"/> runs once it committed.</summary>
+    internal Task SaveFirstHeartAsync(long id, byte[] value, Action publish)
+    {
+        var save = NewTransaction();
+        save.RoleBlob(id, "first_heart", value);
+        return CommitAsync(save, "role/first-heart", _ => publish());
+    }
     public byte[]? LoadPersonal(long id) => LoadBlob(id, "personal");
     public byte[]? LoadSocialOutfit(long id) => LoadBlob(id, "social_outfit");
     public byte[]? LoadEmojiInfo(long id) => LoadBlob(id, "emoji_info");
@@ -410,6 +457,9 @@ public sealed class RoleStore(AccountStore accounts)
     public void SaveMounts(long id, byte[] state, RoleItemPlanBuilder? transaction = null) => SaveBlob(id, "mounts", state, transaction);
     public byte[]? LoadWardrobe(long id) => LoadBlob(id, "wardrobe");
     public Task<byte[]?> LoadWardrobeAsync(long id) => _accounts.ReadAsync<byte[]?>(new RoleProjectionRead(RoleProjectionKind.Wardrobe, id: id));
+    /// <summary>The worn items (grid above 0) of a role, offline roles too, by grid and ItemConfig id.</summary>
+    public Task<List<(int Grid, long Entry)>> LoadWornGearAsync(long id) =>
+        _accounts.ReadAsync<List<(int Grid, long Entry)>>(new RoleProjectionRead(RoleProjectionKind.WornGear, id: id));
     public void SaveWardrobe(long id, byte[] state, RoleItemPlanBuilder? transaction = null) => SaveBlob(id, "wardrobe", state, transaction);
     public byte[]? LoadTotems(long id) => LoadBlob(id, "totems");
     public byte[]? LoadTotemRefineEpoch(long id) => LoadBlob(id, "totem_refine_epoch");
@@ -485,6 +535,8 @@ public sealed class RoleStore(AccountStore accounts)
     public byte[]? LoadBarRoom(long id) => LoadBlob(id, "barroom");
     public byte[]? LoadGmState(long id) => LoadBlob(id, "gm_state");
     public void SaveGmState(long id, byte[] state) => SaveBlob(id, "gm_state", state);
+    public byte[]? LoadOfflineBuffs(long id) => LoadBlob(id, "offline_buffs");
+    public void SaveOfflineBuffs(long id, byte[] state) => SaveBlob(id, "offline_buffs", state);
     public byte[]? LoadJobExpCatchUp(long id) => LoadBlob(id, "job_exp_catchup");
     public void SaveJobExpCatchUp(long id, byte[] state, RoleItemPlanBuilder? transaction = null) => SaveBlob(id, "job_exp_catchup", state, transaction);
     public byte[]? LoadGuildInfo(long id) => LoadBlob(id, "guild_info");
@@ -509,10 +561,22 @@ public sealed class RoleStore(AccountStore accounts)
             : transaction.ReadRoleBlob(_accounts, id, column);
     }
 
+    /// <summary>The checks of <see cref="SaveBlob"/> before its write: staged during the role's selection, or unchanged.</summary>
+    private bool MustWrite(long id, string column, byte[] value)
+    {
+        if (_accounts.TryStage(id, column, value,
+            () => _accounts.Snapshots.Unchanged(id, column, value) || _accounts.Snapshots.PersistedEqual(id, column, value)))
+            return false;
+        if (!_accounts.Snapshots.Unchanged(id, column, value) && !_accounts.Snapshots.PersistedEqual(id, column, value)) return true;
+        SnapshotVerify.Same(value, () => _accounts.ReadSync<byte[]?>(new RoleBlobReadPlan(id, column)), $"role {id} {column} unchanged save");
+        return false;
+    }
+
     private void SaveBlob(long id, string column, byte[] value, RoleItemPlanBuilder? transaction = null, bool force = false)
     {
-        // Stage G: during the role's selection its default blobs are staged and committed together at the end.
-        if (transaction == null && !force && _accounts.TryStage(id, column, value,
+        // During the role's selection its default blobs are staged and committed together at the end. A forced barrier is
+        // staged too: no lazy write of the part can exist before the login finishes.
+        if (transaction == null && _accounts.TryStage(id, column, value,
             () => _accounts.Snapshots.Unchanged(id, column, value) || _accounts.Snapshots.PersistedEqual(id, column, value)))
             return;
         // A login's Load/normalize often saves back exactly what its snapshot read: nothing to write.
@@ -522,7 +586,7 @@ public sealed class RoleStore(AccountStore accounts)
             return;
         }
         if (transaction != null) { transaction.RoleBlob(id, column, value); return; }
-        // C/D 16 part 3: a runtime save of the bytes this process last persisted for the part (no other commit since).
+        // A runtime save of the bytes this process last persisted for the part (no other commit since).
         if (!force && _accounts.Snapshots.PersistedEqual(id, column, value))
         {
             SnapshotVerify.Same(value, () => _accounts.ReadSync<byte[]?>(new RoleBlobReadPlan(id, column)), $"role {id} {column} unchanged save");
@@ -537,12 +601,40 @@ public sealed class RoleStore(AccountStore accounts)
     public byte[]? LoadTasks(long id)
         => LoadBlob(id, "tasks");
 
+    /// <summary>The stored quests when they are known without reading SQL: staged at login or held by the
+    /// session's snapshot. A commit that wrote them drops the snapshot until the next save.</summary>
+    internal bool TryKnownTasks(long id, out byte[]? tasks)
+    {
+        if (_accounts.TryGetStaged(id, "tasks", out tasks)) return true;
+        if (!_accounts.Snapshots.TryBlob(id, "tasks", out tasks)) return false;
+        tasks = SnapshotVerify.Same(tasks, () => _accounts.ReadSync<byte[]?>(new RoleBlobReadPlan(id, "tasks")), $"role {id} tasks");
+        return true;
+    }
+
     public void SaveTasks(long id, byte[] tasks, RoleItemPlanBuilder? transaction = null)
         => SaveBlob(id, "tasks", tasks, transaction);
 
     public byte[]? LoadTaskRuntime(long id) => LoadBlob(id, "task_runtime");
 
     public void SaveTaskRuntime(long id, byte[] runtime) => SaveBlob(id, "task_runtime", runtime);
+
+    /// <summary>The quests (unless <paramref name="tasks"/> is null) and their runtime as <see cref="SaveTasks"/> and
+    /// <see cref="SaveTaskRuntime"/> save them, without the loop waiting on SQLite: the caller awaits the commit. Both
+    /// columns go in one transaction, so a full queue or a crash never keeps one without the other.</summary>
+    internal async Task SaveTaskBlobsAsync(long id, byte[]? tasks, byte[] runtime)
+    {
+        var dirty = new List<(string Column, byte[] Value)>(2);
+        if (tasks != null && MustWrite(id, "tasks", tasks)) dirty.Add(("tasks", tasks));
+        if (MustWrite(id, "task_runtime", runtime)) dirty.Add(("task_runtime", runtime));
+        if (dirty.Count == 0) return;
+        var builder = NewTransaction();
+        // The legacy save's snapshot write-through, per column (as the login's staged blobs).
+        var saves = dirty.Select(d => (d.Column, Token: _accounts.Snapshots.BeginSave(id, d.Column), d.Value)).ToArray();
+        foreach (var (column, _, value) in saves) builder.RoleBlob(id, column, value);
+        bool committed = false;
+        try { await CommitAsync(builder, "task/book"); committed = true; }
+        finally { foreach (var (column, token, value) in saves) _accounts.Snapshots.EndSave(id, column, token, value, committed); }
+    }
 
     /// <summary>The library and its mandatory quest debt share one durable boundary. The source is
     /// the role lifecycle, card id and unlock variant; a replay cannot create another obligation.</summary>
@@ -581,6 +673,15 @@ public sealed class RoleStore(AccountStore accounts)
         builder.ReadRoleBlob(_accounts, role, "wild_afk");
     internal byte[]? ReadAreaConcur(RoleItemPlanBuilder builder, long role) =>
         builder.ReadRoleBlob(_accounts, role, "area_concur");
+
+    /// <summary>The quests and their runtime state written without the loop waiting on SQLite.</summary>
+    internal async Task SaveTaskBookAsync(long role, byte[] tasks, byte[] runtime)
+    {
+        var builder = NewTransaction();
+        builder.RoleBlob(role, "tasks", tasks);
+        builder.RoleBlob(role, "task_runtime", runtime);
+        await CommitAsync(builder, "task/book");
+    }
 
     /// <summary>Only a fully settled task pass may erase the debt; its tasks/runtime snapshot and
     /// debt clear commit together. Award failures leave the original source for reconnect recovery.</summary>
@@ -649,7 +750,7 @@ public sealed class RoleStore(AccountStore accounts)
     }
 
     /// <summary>
-    /// C/D 14: reads the role at one read snapshot on a reader worker and installs it for this login (only for the
+    /// Reads the role at one read snapshot on a reader worker and installs it for this login (only for the
     /// owning account). Returns false when nothing was installed; the store reads then simply go to SQL.
     /// </summary>
     public async Task<bool> PrepareLoginSnapshotAsync(long id, string account)
@@ -666,7 +767,7 @@ public sealed class RoleStore(AccountStore accounts)
     }
 
     public void ReleaseLoginSnapshot(long id) => _accounts.Snapshots.Remove(id);
-    /// <summary>Measurement/rollback switch: false = every login read goes to SQL as before C/D 14.</summary>
+    /// <summary>Measurement/rollback switch: false = every login read goes directly to SQL without snapshot caching.</summary>
     internal bool LoginSnapshots { get; set; } = true;
     internal (long Bytes, double ReadMs) LastLoginSnapshot { get; private set; }
 

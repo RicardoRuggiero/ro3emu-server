@@ -56,6 +56,12 @@ Realm of the Gods extras (`DungeonService.RealmOfGods`, TenGameplayConfig 100101
   uniform), sends `RandomDungeonNotify` with the countdown `FiveGamePlay_RandomDuration`, then runs that boss with the
   Hidden Realm as `MultiDungeonInitData.origin`. The clear counts as the Hidden Realm's (its awards, allowance and
   record, inferred).
+- Boss stats: the boss is `TenGameplayBossConfig._iBoss` with its NPCConfig `_iLevel`, AttriMonsterConfig row and
+  `_kAttriScale`, as any monster. Every Phantom Realm (211xxx) and Realm of the Gods (212xxx) row carries attribute 236
+  `ele_reduce` 10000, the same as the born buff 910801 "Element Counter Immunity": a counter element deals neutral damage
+  to these bosses (`DamageAttributes.CounteredElement`, the scaling of a smaller share is inferred). The server-side
+  correction tables (`AttriDungeonCorrectionsConfig`, `AttriSeasonalCorrectionsConfig`) reach the client as empty rows
+  and every `_iCorrectionID` is 0, so no further scaling is applied.
 - Test aids: `!dungeonsolo on` also admits a lone 30400 entry to a team boss; `!firstclear <boss> [daysAgo] | clear`
   sets the realm's first clear of a boss.
 
@@ -66,21 +72,57 @@ guide (TenChallengeHandbookIDConfig), the mechanic's NPCs and buffs, and the sce
 placement has its reason in the json (`why`, `evidence`, `guessed`).
 
 - A raid boss with a script gets a 0.5 s trial tick when the fight begins. Its trials take turns: one starts
-  `start.firstMs` after the boss engages and then every `start.everyMs`, and once at each `start.hp` threshold (percent
+  `start.firstMs` after the boss engages and then `start.everyMs` after each of its windows ends, and once at each `start.hp` threshold (percent
   of the boss's HP; a big hit fires the passed thresholds once). No trial starts within 6 s of the previous one's end.
   A boss that leaves combat ends its trial without a verdict and restarts its clock.
+  While a moving hazard is out (a sweep, a hunter, a turning beam, a walker, a charge) the tick is 0.1 s. The client
+  reports a running player's place only about every 0.9 s (31082), so every trial judges a walking player where the
+  last report carried on along its direction at the walk speed would put them, for at most 1.5 s (inferred).
 - A trial sends its tips (1022; a CombatCountdownTip's `${1}` is sent as the window's seconds, which the client counts
   down, `UI_Sys_GVE_MarqueeWidgetCtrl`), may hold the boss and play a show skill for its window, deals out colours
   (note buffs, one per player, so every colour in play is someone's), marks random players (a trap or a target), and
   puts out its objects: scene props shown as their NPCConfig `_iNPCType`, or destructible monsters outside the room's
   counted actors (an object without its own AI, or marked `still`, stands still and never strikes back; `hits` per
   player destroy it at any gear; `match` lets only a player of its colour damage it). Pickups hand out a colour through
-  their 32700 interaction.
+  their 32700 interaction or take the player to the next object of their kind; a `linked` object is judged and its
+  interaction still takes the player to the other one. A `sweep` lane object walks its lane's length over the window
+  (a 31081 walk; a bullet unit follows the movement sync, `LC_Movement_BulletPathAgent`), and a player its body (a
+  square of the lane's width, inferred) reaches on the way takes the failure hit at once, once a trial. A monster with
+  `approachMs` walks to the boss in that time and never fights; one within the trial's radius of the boss is gone and
+  costs the players the failure share at once (all arrivals of a trial together at most the outcome's cap). A boss
+  marked `invulnerable` takes no damage while the trial runs; when that trial starts at an HP threshold, the hit that
+  crosses it lands and leaves the boss invulnerable and alive at once (`MonsterUnit.Wound`, on every damage path, over
+  time too), and that trial starts before any other, gap or not. A `chase` object (a bullet unit) walks toward its
+  player (dealt out in turn, another when theirs is down or gone) every `everyMs` at `speed` m/s, aiming within `wander`
+  metres of them, and a player one reaches is caught at once, once a trial; viewers are sent the rest of its walk.
+  A `shuffle` makes two of the spec's objects trade places, `swaps` times every `everyMs` from `startMs`, on the
+  skill's displacement effect (31112); `chosenGfx` lights the chosen object so it can be followed. A `fuse` gives `count`
+  of the objects a buff, the `glow` and the `early` circle and sets them
+  off at `atMs`, the others carrying the `late` circle go off when the window closes; each blast judges the trial's
+  radius around it.
+  A `spin` object (a prop) draws its `warnEffects`, after `warnMs` plays its `beamEffect` and turns `degrees` over the
+  rest of the window (31085 ContinueTurningChangeNtf, also in its entity for late viewers); a player one of its `beams`
+  (`length` x `width`) sweeps across is caught at once, once a trial. A monster object's `show` is played on it when it
+  appears. A sweeping object's `knock` pushes every player it passes over `metres` along its facing on the displacement
+  `effect` (31112, the effect's own move time), again only `againMs` after the last push ends. A `burst` object (a prop,
+  or NPC 0: a point nobody sees) draws `lanes` `warnEffect` rectangles out of itself `warnMs` before `atMs`; at `atMs` it
+  is gone and a flyer `npc` stands on each lane, judged as sweeping it (`length` x `width`) in `ms`; the objects burst `gapMs` apart in the order placed. A sweeping object's `waves` (`count`, `everyMs`, `crossMs`) draws its places again every `everyMs`, each wave sweeping across in `crossMs` and gone after. A sweep catches a player its body passed over (relative to the player) since the last
+  tick, so a fast flyer cannot skip a player.
+  A trial's `pull` draws every player farther than `stopMetres` from the boss to that distance in front of it `atMs`
+  into the window, on the displacement `effect`. Its `link` ties the marked players in pairs as drawn (an odd one stays
+  free) with the `line` effect (custom data 64 Battle_TwoTargetLine, keyed by the first player); a pair farther apart
+  than `metres` is drawn together, each to `gap` from their midpoint on `effect`, the line shown as `stretched` (under a
+  new key: the client redraws a line only for a new key) for `stretchedMs`, and again only `againMs` after the pull.
 - Rules judged when the window closes: per player `stand` (inside an object, of your colour), `avoid` (outside every
   object's circle or lane), `shelter` (behind an object as seen from the boss), `guard` (a marked player with a carrier
   beside), `spread` (a marked player with nobody beside); for the party `occupy` (every object at once), `collect`
   (walk into every object; each one taken can reward its taker), `kill` (every object, or the chosen one), `carry`
-  (touch the object, then hit the boss with it), `lure` (the boss stands in an object's area when the window closes).
+  (touch the object, then hit the boss with it), `lure` (the boss stands in an object's area when the window closes),
+  `charge` (every marked player's lane is drawn at once; charge i starts i x `charge.gapMs` in, its show and lane
+  played again from the second on, takes its aim at `charge.aimMs` and runs at `charge.atMs`; the warning rectangle and
+  the displacement effect are sent by the server, 31119 and 31112; an object whose body lies on the lane's line stops
+  him 1.5 m in front of it, else he stops 1.5 m short of the player, and whoever is in the lane up to where the ground
+  let him go takes the failure hit at once, each charge on its own).
   Boss `breakers` are skills whose landing area destroys the objects in it; `casts` are skills the boss casts at a
   random player during the window; a cast with a `beam` (length, width) is only the skill's show aimed at that player,
   and the objects on its line from the boss are destroyed (no hit, the boss keeps fighting).
@@ -155,41 +197,53 @@ placement has its reason in the json (`why`, `evidence`, `guessed`).
   trapped inside a Bell! Hurry and smash the Bell!'; skill 4380501 'Traps one player inside a Bell, then attacks the
   Bell'): 25 s in and every 60 s one random player is marked (4382301) and the Bell Cage 4380002 stands on them; 4 hits
   per player break it within 12 s, else the marked player takes 60% as 4380501. **Hidden Bell** (tip 5007; guide
-  1050801; skill 4380601): 45 s in and every 60 s three Riddle Bells 4380004 stand at points 21-23 beside her, one shows
-  Charged Bell 4380001 for 4 s; breaking that one (3 hits per player) within 15 s solves it, else everyone takes 40%.
-  **Moonlight** (tip 5006; guide 1050802 Cat and Mouse): 65 s in and every 60 s a Spotlight Projectile 4380006 lands
-  under every player; whoever is still within 3 m after 4 s takes 35% as Spotlight Game 4380701 and Blind 4381901 (3 s).
-  **Charged bells** (tip 5008; guide 1050803 Nowhere to Hide): 85 s in and every 60 s the Four-Corner Bells 4380008
-  stand at points 24-27; within 6 m of one after 6 s: 40% as 4380801. Inferred: all timing, hits and damage; the bells
-  do not visibly shuffle (remember the glowing one), the spotlights do not wander, and the second (uncharged) blast of
-  Nowhere to Hide is left out.
+  1050801; skill 4380601): 45 s in and every 60 s three Riddle Bells 4380004 stand at points 21-23 beside her, the
+  charged one glowing (4380649, 10.2 s), then five times every 1.5 s two of them trade places in view on the shuffle's
+  displacement 4380616 (500 ms); breaking the charged one (3 hits per player) within 15 s solves it, else everyone takes
+  40%. **Moonlight** (tip 5006; guide 1050802 Cat and Mouse): 65 s in and every 60 s she holds her Spotlight Game
+  4380701 for 20 s (the darkness is left to its show) while two sets of Spotlight Projectiles 4380006 (two per player
+  each, three to seven) set out from points 21-27 and hunt their players, walking every 2 s toward a random spot within
+  6 m of them at 4 m/s (_iSpeed 400), handed to another player when theirs is down or gone; one that reaches a player (3 m)
+  costs 35% as 4380701 and Blind 4381901 (3 s), once a trial. **Charged bells** (tip 5008; guide 1050803 Nowhere to
+  Hide): 85 s in and every 60 s the Four-Corner Bells 4380008 stand at points 24-27, two of them charged (4380001, the
+  start glow 4380876 and the 6 s circle 4380878), the others with the 12 s circle 4380877; the charged ones go off after 6 s, the others after
+  12 s, and within 6 m of a bell when it goes off costs 40% as 4380801, each time. Inferred: all timing, counts, speeds
+  and damage (the footage shows the darkness with wandering spotlights and the two waves of bells).
 - Golden Thief Bug (five-player raid, sewers 3120401; easy 4300001, normal 4300000): **Sandstorm** (tips 4802 'A
   sandstorm is coming! Use the wormholes to avoid it!' and 4801; guide 1050101 Wormhole, 1050102 Sandstorm): 30 s in and
   every 60 s he burrows (4301801) for 10 s while two storms 4300004 come in from random edge points of the editor's
-  'Sandstorm' group (21/23/24/25), each a 60 x 16 m lane across the field. The 'Wormhole 2' burrows 4300007 stand at the
-  corner points 41, 38, 42, 45 just outside both lanes; their interaction takes a player to the next one. Still in a lane
-  at the end: 40% as 4305201. **Burrow** (tips 4803 'Guide Golden Thief Bug toward a wormhole!' and 4809 'Golden Thief Bug
-  will burrow again in ${1} seconds!', 15 s): 55 s in and every 60 s two burrows 4300002 stand at random points of the
-  'Wormhole' group (27-36); the boss must be within 4 m of one when the count ends (he burrows there and resurfaces,
-  4305901, 4 s), else everyone takes 40% as 4305301. Inferred: lanes and their width, timing, damage, the lure rule
-  itself. Earthquake (guide 1050103; 4305601, easy 4307001/4307101) stays in his own rotation.
+  'Sandstorm' group (21/23/24/25), each sweeping a 60 x 16 m lane across the field in the 10 s. The 'Wormhole 2' burrows
+  4300007 stand at the corner points 41, 38, 42, 45 just outside both lanes; their interaction takes a player to the
+  next one. Reached by a storm: 40% as 4305201. **Burrow** (tips 4803 'Guide Golden Thief Bug toward a wormhole!' and
+  4809 'Golden Thief Bug will burrow again in ${1} seconds!', 15 s): 55 s in and every 60 s two connected burrows
+  4300002 stand at random points of the 'Wormhole' group (27-36), either one's interaction taking a player out of the
+  other; the boss must be within 4 m of one when the count ends (he burrows there and resurfaces, 4305901, 4 s), else
+  everyone takes 40% as 4305301. Inferred: lanes and their width, the storms' even speed and body, timing, damage,
+  the lure rule itself. Earthquake (guide 1050103; 4305601, easy 4307001/4307101) stays in his own rotation.
 - Mistress (five-player raid, Mjolnir 3120301; easy 4330001, normal 4330000): **Hornet Formation** (tip 4314409 'A swarm
-  of Bee Infantry is approaching'; guide 1050401): 25 s in and every 75 s four Marching Hornets 4330006 from the north
-  edge points 22-27 and four from the west edge points 48-53, each a 60 x 5 m lane; in a lane after 8 s: 40% as Swarming
-  Bees 4331301. **Hornet Advance** (tip 4314409; guide 1050402): 50 s in and every 75 s five of the six offset west rows
-  61-66 march (60 x 10 m), one gap left; in a lane after 8 s: 30% as 4331601. **Hornet Charge** (tip 4314410 'Bee Cavalry
-  will target players and charge'; guide 1050403): 70 s in and every 75 s two random players get a warning zone 4330004
-  (6 m) under them; anyone in a zone after 5 s takes 45% as 4331501. **Angry** (tip 4314411 'Infantry and cavalry will
-  appear together'): at 50% HP she holds (4332101) while four north lanes and the two zones come together; 50% to those
-  caught after 8 s. Inferred: all lanes, widths, timing and damage; no knockback, no eight-way charge.
+  of Bee Infantry is approaching'; guide 1050401): 25 s in and every 83 s, for 20 s in three waves 6 s apart, four Marching Hornets 4330006 from the north
+  edge points 22-27 and four from the west edge points 48-53 each charge across the field in 8 s (10 m wide rows, as
+  the advancing ones); one that reaches a player: 40% as Swarming Bees 4331301. **Hornet Advance** (tip 4314409; guide 1050402 'knocking back any
+  players they touch'): 50 s in and every 83 s, for 20 s in three waves 6 s apart, five of the six offset west rows 61-66 advance across the field in 8 s
+  (10 m wide), one gap left; the first touch costs 30% as 4331601, and every touch pushes the player 5 m ahead of the row
+  on the knockback 4339915 (31112, 100 ms). **Hornet Charge** (tip 4314410 'Bee Cavalry will target players and charge';
+  guide 1050403 'damage in eight directions'): 70 s in and every 81.5 s two random players get a 6 m ring 4339951 where
+  they stand; 2 s before the 5 s mark eight 35 x 4 m lanes 4339952 are drawn out of that place, 45 degrees apart; at 5 s
+  a Charge Projectile 4330005 (its model is the 35 m charge) runs down each lane, judged over 1.2 s; one that reaches a
+  player: 45% as 4331501; the second player's star bursts 6 s after the first. **Angry**
+  (tip 4314411 'Infantry and cavalry will appear together'): at 50% HP she holds (4332101) while four north hornets
+  charge across in 8 s and the two zones burst 6 s apart; 50% to those caught. Inferred: all lanes, widths, timing, damage and the push's length.
 - Maya (five-player raid, Ant Hell 3120501; easy 4340005, normal 4340000): **Quicksand** (tip 5201 'Quicksand will strike
   in ${1} seconds! Hide behind a stone pillar', 10 s; guide 1050502): 35 s in and every 70 s Maya holds (New Ultimate
-  4342601) while one stone pillar 4340006 per player (two to four) rises at the diagonal points 32-35, 14 m out; a player
-  not in a pillar's shadow (2 m either side, 6 m deep, as seen from Maya) takes 50%. **Petrify Mist** (guide 1050503;
-  4342301): 55 s in and every 70 s a mist circle 4340015 lands under every player; still within 4 m after 4 s: 30% and
-  Petrify 4340301 (3 s). **Sandstorm meteors** (tips 5202 and 5203, 8 s): at 40% HP the same shelter with the pillars at
-  the row points 36, 37, 40, 41 (4343401). Inferred: timing, shadow size, damage; the pull to the centre and Silk Spit's
-  link (guide 1050501) are not reproduced: the link's pull is a server-side movement the client data does not describe.
+  4342601) while one stone pillar 4340006 per player (two to four) rises at the diagonal points 32-35, 14 m out; 1 s in
+  every player is drawn to 5 m from her (guide 'Maya first pulls players back to the center'; the displacement 4340810 of
+  her older quicksand show 43408); a player not in a pillar's shadow (2 m either side, 6 m deep, as seen from Maya) when
+  it ends takes 50%. **Petrify Mist** (guide 1050503; 4342301): 55 s in and every 70 s a mist circle 4340015 lands under
+  every player; still within 4 m after 4 s: 30% and Petrify 4340301 (3 s). **Silk Spit** (guide 1050501; 4340601): 70 s in
+  and every 80 s four random players (Player Link 4340201, only those tied) are tied in pairs for 20 s by the silk line 4349903; a pair
+  more than 8 m apart is drawn together on 4340810, its line red (4349904) for 0.4 s. **Sandstorm meteors** (tips 5202
+  and 5203, 8 s): at 40% HP the same pull and shelter with the pillars at the row points 36, 37, 40, 41 (4343401).
+  Inferred: timing, shadow size, damage, how close the pull stops, the link's distance and where a pair is drawn to.
 - Osiris (five-player raid, Pyramid 3120601; easy 4360004, normal 4360000): **Dark Pulse** (tip 5003 'Dark Pulse will be
   unleashed in ${1} seconds! Use Dark Pulse to destroy the Horongs!', 20 s; guide 1050601/1050602): 25 s in and every 60 s
   one Horong 4360006 per player (two to four) stands at random points of 58-63/65-73; every 4 s Osiris aims a Dark Pulse
@@ -200,27 +254,36 @@ placement has its reason in the json (`why`, `evidence`, `guessed`).
   4361701. Inferred: the beam's size, that it neither hurts nor bounces, timing and damage; the walls do not rotate.
 - Pharaoh (five-player raid, Sphinx 3120701; easy 4370000, normal 4370001): **Coffin Trap** (tips 4370001 'Your teammate
   ${1} is trapped in a coffin!' with the player's name, and 4370004; guide 1050702): 25 s in and every 60 s a random
-  player is wrapped in the Shroud 4370501 and Pharaoh's Coffin 4370002 stands on them; 4 hits per player break it within
-  12 s, else the trapped player takes 60% as 4372101. **Divine Light Purification** (tips 4370002 'hide behind the
+  player is wrapped in the Shroud 4370501 (immobilized) and Pharaoh's Coffin 4370002 stands on them playing its sinking
+  show (4377501, show 43722: 10 s Perf3); 4 hits per player break it within 10 s, else the trapped player takes 60% as
+  4372101. **Divine Light Purification** (tips 4370002 'hide behind the
   Pyramid!' and 4314408; guide 1050703): 45 s in and every 60 s he holds charging (4371101) for 8 s while the pyramids
   4370003 stand at the four corner points 66-69 (each with an air wall in the editor); a player outside every pyramid's
   shadow (2 m either side, 6 m deep) takes 55%. **Marked** (tip 4370005 'Move Away from the marked player!'): 65 s in and
   every 60 s two random players get the AOE Marker 4374901; after 6 s a marked player with anyone within 6 m, and those
-  beside them, take 40% as Grasp of the Dead 4370401. **Death Ray** (guide 1050701): 85 s in and every 60 s two pyramids
-  4370004 (with Pyramid Laser 4375101) stand at random inner corner points 22-25 facing the centre, each firing a 45 x
-  6 m lane; in a lane after 6 s: 50% as 4375101. Inferred: all timing, sizes and damage; the coffin does not sink and the
-  ray does not sweep.
+  beside them, take 40% as Grasp of the Dead 4370401. **Death Ray** (guide 1050701): 85 s in and every 60 s the Eye of
+  the Pyramid 4370004 stands at the centre (point 30), draws its 70 x 3 m lane warning 4375109 for 2.5 s, then fires its
+  two-armed laser 4375102 (7 s) and turns half a circle over those 7 s (31085, a `spin` object); a player a beam sweeps
+  across takes 50% as 4375101, once a trial. Inferred: all timing, sizes and damage (the footage, Normal, shows one
+  two-armed line turning about 180 degrees in 6-7 s; the four-armed 4375103 is left out).
 - Baphomet (five-player raid, Labyrinth 3120901; easy 4390000, normal 4390001): **Demonic Pillar** (tip 4314472 'Full-screen
   attack! Quick, get behind a stone pillar!'; guide 1050902): 30 s in and every 70 s he holds (4393301) for 8 s while the
   six stone pillars 4390004 stand at the hexagon 29-34, 20 m out (the editor's six air walls are their bodies); a player
   outside every pillar's shadow (2 m either side, 6 m deep) takes 50%. **Pillar blast** (tip 4314475 'The stone pillar is
   about to explode! Move Away!'): 44 s in and every 70 s the pillars stand again; within 5 m of one after 5 s: 30% as
-  4392501. **Summon Evil** (tip 4314474 'Stop the illusions from approaching Baphomet!'; guide 1050903): 60 s in and every
-  70 s one illusion 4390003 per player (two to six) appears on the outer hexagon 36-41; 6 hits per player kill one; each
-  left after 20 s costs everyone 15% (at most 45%) as 4392801. **Scythe Dance** (tip 4314476; guide 1050901): at 60% and
-  30% HP he holds sweeping (4391601) while a hell ring 4390002 lands under every player; still within 3 m after 5 s: 35%.
-  Inferred: timing, sizes and damage; the illusions stand where they appear and never strike (an object's `still`),
-  and the charge at a player (4314473) is not reproduced.
+  4392501. **Charge** (tip 4314473 'Baphomet will Charge toward a player! Quickly, hide behind a Stone Pillar!'): 55 s
+  in and every 70 s, with the pillars standing, the lane of Baphomet_Rush1 4391901 (EffectData 4391921, a 100 x 6 m
+  rectangle that keeps facing its target for 3.5 s) is drawn to a random player and he runs it at 4 s on its
+  displacement 4391920; a pillar on the lane stops him, anyone in it up to there takes 60%. At 30% HP the **Triple
+  Charge** draws three lanes at once and runs them 5 s apart. **Summon Evil** (tip 4314474 'Stop the illusions from
+  approaching Baphomet!'; guide 1050903): once, at 20% HP (the crossing hit leaves him invulnerable at once), he takes no
+  damage while one illusion 4390003 per player (two to six) walks from the outer hexagon 36-41 to him over 35 s; 6 hits
+  per player kill one; each that gets within 3 m of him costs everyone 15% as 4392801, and he can be hurt again once
+  none is left (after 45 s, 15% for each still walking; arrivals and those left together at most 45%). **Scythe Dance** (tip 4314476; guide 1050901): at 60% and 30% HP he
+  holds sweeping (4391601) while a hell ring 4390002 lands under every player; still within 3 m after 5 s: 35%.
+  Inferred: timing, sizes and damage (the live footage shows the lanes, the 20% hold of his HP and the copies walking
+  to him); the illusions never strike. Each illusion is joined to him by 4399902 while it lives, sent as his custom
+  data 64 Battle_TwoTargetLine (an object's `tether`), the client's way to draw a line between two units.
 
 Policies below remain **(inferred)** except for explicitly identified client contracts; they do not establish
 original-server encounter parity:
@@ -244,6 +307,11 @@ original-server encounter parity:
    Killing all configured actors before the time limit wins; timeout, surrender or defeat loses.
 5. For finite OnClickRevive counts, the boss's initial count is per participant. The existing map resurrection point,
    full HP and all-dead loss when no revival option remains are inferred. Scene 3120401 is explicitly NoRevive.
+   NoRevive refuses only the dead player's own revive (ErrorCodeConfig 554). In a boss room (Phantom Realm, every
+   TenGameplayBossConfig dungeon) a teammate's skill or item revive works while the party's count lasts: the boss's
+   `_iOriginalReviveNum` plus the Divine Blessing's `_iAddReviveNum` ("the number of party Revives available in the
+   Dungeon"), then ErrorCodeConfig 570 "Not enough party Revive attempts remaining". Sharing it across the whole room
+   and spending one per revive are inferred.
    The top-level automatic mode appears only in other gameplay types here; no script-only mode is given a generic
    self-revive bypass.
 6. Only the leader may surrender or reset. Reset requires settlement, repeats admission/readiness and creates a new
@@ -255,8 +323,16 @@ original-server encounter parity:
    increment, and later periods accumulate increments up to the configured cap. No allowance is spent on entry.
    Not original: `Ro3Emu:Testing:UnlimitedRewards` (a test realm switch, [activities](activities.md#test-realm-switches-ro3emutesting))
    pays every won clear without checking or spending the balance, and 5062 shows nothing used.
-9. A first personal clear grants the same configured personal reward without spending a recurring balance. The
-   independent first-pass state changes directly to Finish=2 after automatic settlement; no separate bonus is invented.
+9. A first personal clear grants the same configured personal reward without spending a recurring balance.
+   Separately, the boss's first-clear reward (`TenGameplayBossConfig._iPartAward`, MultiverseGroupConfig ->
+   AwardConfig) is paid by claim: 5062 `isFirst` is 1 (Complete) once the boss is cleared and unpaid, and 82587 pays it,
+   rolled once, in the commit that marks it paid (`State.FirstPassPaid`); `isFirst` is then 2 (Finish). Claiming a Hard
+   boss also pays the Normal boss in the same `_kBoss` slot when that one is still unpaid ("you will directly Claim that
+   Boss's Normal First Clear Rewards", Phantom Realm rules). A boss with `_iPartAward` 0 shows Finish once cleared.
+   Paying by claim instead of at settlement (82584 `firstPassAward`), and offering it to roles cleared earlier, is the
+   maintainer's choice *(inferred: the client supports both)*. The paid flags reset with the season, as the records do,
+   so each season pays the reward again (the maintainer's decision on #228; the Realm of the Gods rules say "First Clear
+   records ... from the previous Season's dungeon will not be Kept", and the Phantom Realm rules don't say).
 10. Normal spends its own extra balance first, then an unlocked same-type Hard balance, paying the selected Normal
     boss's reward. When Lua's same-type lookup has multiple Hard candidates, the lowest config id wins.
 11. Team-boss world loot is suppressed because the personal award is paid with its allowance. Story results report
@@ -317,7 +393,8 @@ Reconstructed story encounters (`ReconstructedDungeons`, switch `Ro3Emu:Reconstr
   (`LC_DunGeon_VarDefine.lua:736-741`, processed by `LC_SceneCom_GuideGfx`, which draws each route as the guide arrow
   line), and to an empty list in a 30404 var change after the clear. **(inferred)**: the scripts that set 10021 are
   not in the client, so all routes show from the start (a scene's routes chain into one path: the Culvert's 19 ends
-  where 21 starts). `DungeonService.GuideWays`, `SceneEditorGuides`.
+  where 21 starts), unless the scene names each step's routes (`guides.routes`, 1000301 and 1000401): then a step shows only its
+  own, in 30401 and in a 30404 var change when it begins. `DungeonService.GuideWays`, `SceneEditorGuides`.
 - Solo tuning: the story bosses were built for the original's allied NPC
   companions (mostly not reproduced); untuned, a level-matched player died in 3-36 s and needed 3-38 minutes to win.
   `soloTuning` scales each story template's HP and attack (basis points) so a Swordman at the boss level, every stat
@@ -365,12 +442,15 @@ Reconstructed scripted scenes (`Reconstructed/scripted-scenes.json`, same switch
     interaction 5300021, message 5300022), 'Help the Professor Up' (5300026, message 5300023) and the chest (5300052,
     message 5300024), each interaction opened by buff group 53014.
   - The airship (1000501): the chitchat with Bobo, the captain, Wule and Boya (their gated auto-range bubbles
-    5300031-5300034, all four), the boarding and the Evil Boss as before, the look around after the battle (five
+    5300031-5300034), the boarding and the Evil Boss as before, the look around after the battle (five
     bubbles 5300048-5300052) and the talk with the injured captain (dialogue 530003802, whose option triggers
     interaction 5300039 and message 5300039). Stage 2, the cannons, is **inferred**: each 'Board the Cannon' (5300006) on
     one of the three Cannons 5300022 fires 5365001 from the player at the nearest enemy airship (5300015 at point 24,
     5300053 at 61), and three boardings sink a ship at any level; sinking both ends the stage. The original's
     UpperCannon gameplay status (GameplayStatusConfig 12) has no abilities in the client data.
+    The chitchat and the look around each end on the first crew bubble the player walks into (**inferred**): their
+    DungeonQuestConfig goal is [1], which the tracker shows without a counter, so it could never say who was still
+    missing, and waiting for every bubble left players stuck at 'Take a look around'.
   - Payon Forest (1022001): 'Cover Boya and Wule' (reach the standoff point 22 between them and Eddga), then Eddga
     with Boya and Wule (5300086/5300087) fighting beside the player as companions (below).
   - The Peco Peco nest (1051001): the Elusive Pecopeco with the Ancient Nest and Bragis shown.
@@ -417,21 +497,35 @@ Reconstructed scripted scenes (`Reconstructed/scripted-scenes.json`, same switch
   after it. The engine is generic (`DungeonService.Scripted`): nothing knows a scene, task or NPC id.
   A step may also have a ride (`after.ride`, a `m_kGuidePoints` route): when a player completes it by using an actor,
   that actor walks the route at its own `UnitConfig._fSpeed` (the Deniro: 5.25 m/s) and the participants are moved
-  with it in 100 ms forced-position steps, then the teleport and the next step follow (`DungeonService.Ride.cs`).
+  with it every 100 ms, then the teleport and the next step follow (`DungeonService.Ride.cs`). A seated rider's seat
+  carries it; a rider who is not seated is told to walk there itself (**(proven)** transType 3 ServerControl calls the
+  local player's controlled unit's `SetMoveTargetPos` in every scene, the one transition type a surface scene does not
+  ignore: `LC_Scene_Sync.lua`, `_syncUnitMoveState`) and other viewers are told as if it had walked there.
+  `after.speed` sets the carrier's speed in percent for the ride (sent as attribute 113, which the client moves it
+  at). With `after.drive` (a region) a seated driver steers the carrier after the route (seat `_iType` 0, Driver:
+  `LC_PassengerComponent` hands it the vehicle, `ChangeControlUnit`, and unblocks Move): the carrier follows the
+  driver's walk reports, the exit button is refused (**(inferred)**: holding the driver until the region is a guess,
+  play-tested), and a walk into the region puts the riders down before the teleport; the leg between two reports is
+  tested too, as at 150% a driver can cross the narrow region between them. Other players in the dungeon do not see the
+  Deniro move during the drive: `DroveAsync` updates it on the server only (left for later, only a solo run was
+  played). With `after.alone` the carrier walks the route by itself (nobody is moved with it, it offers no
+  interaction on the way and is shown again where it parked, as the client keeps an NPC's interaction range where it
+  appeared **(inferred)**). 1000301: after the feeding the Deniro walks guide 35 to Bobo's place alone at 150%, then the
+  ride seats the player, who drives it down guide 36 to region 31 (play-tested).
   **(inferred)**: the client has no ride rule (the route and the scene's camera animation are data with no trigger, and
   the original's server script is not shipped), so the speed, the step size and the missing mount are guesses and the
   camera animation (`mianstorybingyicamera`) is not played.
   A step may also hold (`after.hold`, ms, scaled by `ScriptedScenePacePercent`): once it is completed, the next step or the
   result waits that long, so what the step showed is not cut. **(inferred)**: the original script is not shipped and the
   client data has no duration for these, so the airship's holds are estimates (the chitchat's 13 s is the longest of its four
-  bubbles, 12 to 22 words each at `PublicParamConfig.BubblePerWordTime` 2; 2 s between boarding groups, 3 s after the Evil Boss,
+  bubbles, any of which ends it, 12 to 22 words each at `PublicParamConfig.BubblePerWordTime` 2; 2 s between boarding groups, 3 s after the Evil Boss,
   4.5 s for the captain's closing line). When a scripted scene is settled its defeated enemies keep their bodies and go by their
   own `_iBodyRemainTime` (Eddga's body stays where it fell); the living ones and the scene actors are cleared as before.
-  An actor interaction whose `NPCInteractConfig._iStatusID` is a vehicle status (the Deniro's first Ride, 5300005)
-  seats the player in the actor's seat through `WorldInteractionService` (32702, seat 32704; the client's exit button
-  works as for any vehicle); the actor puts them down after 2 s (`SeatedRideMs`, **(inferred)**: nothing in the
-  client says how long the first, failing ride lasts) or when they leave the scene. The second Ride (5300008) has no
-  gameplay status, so the player is not seated during the ride to the depths.
+  An actor interaction whose `NPCInteractConfig._iStatusID` is a vehicle status (the Deniro's Ride, 5300005) seats the
+  player in the actor's seat through `WorldInteractionService` (32702, seat 32704); in 1000301 the seat holds them
+  while they drive the Deniro (the client's exit button and the interaction 4900025 are refused, `ExitHeld`) until
+  the end region puts them down, or they leave the scene. The Deniro's 'Try to Ride' (5300008, no gameplay status,
+  buff 5365101) is not a step of this reconstruction: the walk to Bobo's place follows the feeding.
 - Client events: 32700 on a scene actor (its own UID namespace) with one of the actor's `_iInteractID`, also counted as
   the dungeon message of that interaction's server-hosted action 210 `SendDungeonMessage` (the client never runs it);
   a walk into a server region (regionType 2; no client consumer registers them, so the client never reports them;
@@ -446,11 +540,21 @@ Reconstructed scripted scenes (`Reconstructed/scripted-scenes.json`, same switch
   once in a 30404 var-change event and
   never kept in 30401 (the client calls the function on every push). Louie's game plays stories 1013 and 1014 (plots
   140010 and 140020), which no task triggers and which show this Culvert, Louie's gang and dialogues 1010627001-004.
+- Slides: a step's `slide` (1000201's egg passage) switches each participant's client to its own steerable slide
+  (`LC_Movement_Controller_Slide`) with custom data in 31018 (`enum_CustomData`): Player_SlideSpeed 5400003
+  [side, down] in cm/s, Player_SlideCameraId 5400005, then Player_SlideState 5400001 = 1 (the client enters the slide
+  only once it has a speed). The client moves the player down the steepest slope, steers it with the joystick and
+  reports its position every 0.1 s, so a sliding walk skips the walk check (`SceneService.WalkOnRide`;
+  PublicParamConfig.IgnoreVerifyMaps lists 1000201 and 1000301) and a region is tested along the leg since the last
+  report. The step's buff (5363201, the speed lines; cleared by a scene change or death) is given with it. The step's
+  completion sends state 0 and plays its end skill's 31100 timeline; leaving the scene first also ends it. The speeds,
+  camera 14, the buff and the scene's 1 s wait before its continuation (`continueAfterMs`, then the client's
+  black-screen transition) are **(inferred)**, chosen in play-testing.
 - The next step (or the settlement) after a completing event runs in its own owner scope (`GameLoop.PostLegacy`): the
   route of the message that completed it does not reserve the settlement's role locks. Scene actors are room props
   (`InstanceService.AddPropAsync`), removed at settlement and before the room's final cleanup.
 - Guessed (see each scene's "guessed" list): the corridor region that ends 1000201's first stage, Bobo's place there,
-  the jump as a teleport, the ride to the depths as a walk of guide route 36 (see below), no exploding ant eggs, no seamless 1000201 to 1000301 transfer, which bell hides
+  the jump as a teleport, the Deniro's walk to Bobo's place after the feeding and the ride to the depths as a drive to region 31 (see below), no exploding ant eggs, no seamless 1000201 to 1000301 transfer, which bell hides
   Katie (from both stories), a wrong guess changing nothing, the instrument retrieved within 4 m of mark point 37.
 - `DungeonTests.Scripted` resolves each scene against the client data, plays each one through its client events (wrong
   and premature events included) to a clear, and checks that the story step is delivered and the next one offered.
@@ -474,14 +578,15 @@ Not implemented or unqualified:
   [dungeon-inventory.md](dungeon-inventory.md) for the per-scene inventory.
 - Exported team-boss identity and scene are used, but boss phases, scripted waves/delays, mechanics and task scores
   are not recovered from UI phase descriptions. The team test qualifies a basic boss combat loop, not its encounter.
-- Matchmaking, tactical-team changes, auction/party rewards, honor and an independently mapped first-pass bonus.
-  82587 refuses with RewardMissing; `_iPartAward` and preview rewards do not invent an auction payout.
+- Tactical-team changes: a run keeps its preformed squad (`DungeonService.SendRosterAsync`); there is no reorganization.
+- Auction lots come only from the boss's configured `_iGuildAward` roll; `_iPartAward` and preview items never become
+  lots.
 - 30123 belongs to Dragon Island and 30132 to Dragon Island/LeisureForty client paths, so ordinary dungeons do not
   emit those mode-specific pushes. The 30126 alias/scoring formula is unverified; no fabricated scoring push is sent.
 - Full client UI behavior, especially empty auction/first-pass repeated fields in 82584. This has not been checked
   in the original client; protobuf/wire tests do not prove screen rendering.
 
-Tests (`DungeonTests`, `TowerTests`, `TowerShopTests`):
+Tests (`DungeonTests`, `TowerTests`, `TowerShopTests`, `FirstPassAwardTests`):
 
 - The revive case moves the player with the authoritative in-map teleport before its wire kill; the server rejects
   a 33 m walk immediately after a revive as a speed violation.

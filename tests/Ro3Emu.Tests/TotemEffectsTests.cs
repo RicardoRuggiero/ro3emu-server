@@ -21,7 +21,7 @@ public sealed class TotemEffectsTests : IAsyncLifetime
         var (httpPort, microPort, gamePort) = TestPorts.FreePorts();
         _app = ServerHost.Create([], o =>
         {
-            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = httpPort; o.MicroGatePort = microPort; o.GameGatePort = gamePort;
         });
         await _app.StartAsync();
@@ -32,7 +32,6 @@ public sealed class TotemEffectsTests : IAsyncLifetime
     {
         await _app.StopAsync();
         await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -44,7 +43,11 @@ public sealed class TotemEffectsTests : IAsyncLifetime
         await bot.EnterGateAsync();
         long role = (await bot.CreateRoleAsync("Effect")).RoleBaseInfo.Id;
         await bot.EnterWorldAsync(role);
+        await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(() => CheckActivePlanAsync(role));
+    }
 
+    private async Task CheckActivePlanAsync(long role)
+    {
         var registry = _app.Services.GetRequiredService<SessionRegistry>();
         var session = registry.All().Single(s => s.Role?.Id == role);
         var effects = _app.Services.GetRequiredService<TotemEffects>();
@@ -64,12 +67,13 @@ public sealed class TotemEffectsTests : IAsyncLifetime
             },
         };
         session.Items.Add(item);
-        session.Totems!.TotemPlans[0].SetUpTotem[1] = item.Guid;
+        session.Profile.Totems!.TotemPlans[0].SetUpTotem[1] = item.Guid;
         await effects.RefreshAsync(session);
         Assert.Contains(session.Buffs, b => b.IsPassive && b.SourceId == item.Guid && b.ConfigId == 2500201 && b.ExpireMs == long.MaxValue);
         Assert.Equal(1.01, effects.OutgoingMultiplier(session, magic, DamageHitResult.Normal), 3);
         Assert.Equal(0.99, effects.IncomingMultiplier(session, DamageHitResult.Normal), 3);
         Assert.Equal(1.01, effects.HealingMultiplier(session), 3);
+        CheckDoubleCriticalModifiers(session, effects, magic, item.Guid);
 
         // Client preview opcode 10 uses inclusive >=80% and BaseLv-scaled component 1043.
         session.CurrentHp = null;
@@ -80,11 +84,11 @@ public sealed class TotemEffectsTests : IAsyncLifetime
 
         // The registered op-2 passive grants a timed active floor when a normal attack or skill lands.
         var normal = data.Row("SkillConfig", 1000001)!.Value;
-        foreach (var handler in combat.CastLanded) await handler(session, normal);
+        await combat.CastLanded.InvokeAsync(session, normal);
         var stack = Assert.Single(session.Buffs, b => b.ConfigId == 2500401 && b.SourceId == item.Guid);
         Assert.Equal(1, stack.PileCount);
         Assert.Equal(1, session.Buffs.Count(b => b.ConfigId == 2500401));
-        for (int n = 0; n < 3; n++) foreach (var handler in combat.CastLanded) await handler(session, normal);
+        for (int n = 0; n < 3; n++) await combat.CastLanded.InvokeAsync(session, normal);
         stack = Assert.Single(session.Buffs, b => b.ConfigId == 2500401 && b.SourceId == item.Guid);
         Assert.Equal(3, stack.PileCount); // op18 raises this instance's category cap 2 -> 3.
         Assert.Equal(250, effects.Attributes(session, item, 10053005).Where(a => a.Id == 213).Sum(a => a.Value));
@@ -98,13 +102,30 @@ public sealed class TotemEffectsTests : IAsyncLifetime
         Assert.Contains(session.Buffs, b => b.ConfigId == 2500401 && b.IsTotemOwned && b.SourceId == item.Guid && b.PileCount == 3);
 
         // Switching away removes the exact source's passive registration and floor, leaving the ordinary buff.
-        session.Totems.CurrentPlan = 1;
+        session.Profile.Totems.CurrentPlan = 1;
         await effects.RefreshAsync(session);
         Assert.DoesNotContain(session.Buffs, b => b.SourceId == item.Guid);
         Assert.Contains(session.Buffs, b => b.ConfigId == 2500401 && !b.IsTotemOwned && b.SourceId == role);
         Assert.Equal(1d, effects.OutgoingMultiplier(session, magic, DamageHitResult.Normal));
         Assert.Equal(1d, effects.IncomingMultiplier(session, DamageHitResult.Normal));
         Assert.Equal(1d, effects.HealingMultiplier(session));
+    }
+
+    private static void CheckDoubleCriticalModifiers(GameSession session, TotemEffects effects, System.Text.Json.JsonElement magic, long source)
+    {
+        var bonus = new ActiveBuff(99123, 99123, long.MaxValue, 0,
+            [(DamageAttributes.CritDamage, 3000), (DamageAttributes.CritDamageTaken, 3000)], source, IsTotemOwned: true);
+        session.Buffs.Add(bonus);
+        try
+        {
+            double dealt = effects.OutgoingMultiplier(session, magic, DamageHitResult.Critical);
+            double taken = effects.IncomingMultiplier(session, DamageHitResult.Critical);
+            Assert.True(dealt > effects.OutgoingMultiplier(session, magic, DamageHitResult.Normal));
+            Assert.True(taken < effects.IncomingMultiplier(session, DamageHitResult.Normal));
+            Assert.Equal(dealt, effects.OutgoingMultiplier(session, magic, DamageHitResult.DoubleCritical));
+            Assert.Equal(taken, effects.IncomingMultiplier(session, DamageHitResult.DoubleCritical));
+        }
+        finally { session.Buffs.Remove(bonus); }
     }
 
     [ClientDataFact]
@@ -120,16 +141,20 @@ public sealed class TotemEffectsTests : IAsyncLifetime
         var registry = _app.Services.GetRequiredService<SessionRegistry>();
         var session = registry.All().Single(s => s.Role?.Id == first);
         var buffs = _app.Services.GetRequiredService<BuffService>();
-        await buffs.AddStackAsync(session, 2500301, 60000, 990002, 2);
+        // EnterWorldAsync can return before the loaded hooks finish enumerating the role's buffs.
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        await loop.InvokeAsync(() => buffs.AddStackAsync(session, 2500301, 60000, 990002, 2));
         await bot.Inbox.WaitAsync(e => e.IsGame(CharacterService.OnePropertyChange), TimeSpan.FromSeconds(10));
-        Assert.Contains(session.Buffs, b => b.IsTotemOwned && b.ConfigId == 2500301);
-
-        // Expiry/removal during an ordinary map load must still update the later ENTITYSELF snapshot.
-        session.SceneLoading = true;
-        await buffs.RemoveAsync(session, session.Buffs.Single(b => b.IsTotemOwned && b.ConfigId == 2500301));
-        Assert.Equal(attack, session.EntityProperties.Single(p => p.Id == 103).Value);
-        session.SceneLoading = false;
-        await buffs.AddStackAsync(session, 2500301, 60000, 990002, 2);
+        await loop.InvokeAsync(async () =>
+        {
+            Assert.Contains(session.Buffs, b => b.IsTotemOwned && b.ConfigId == 2500301);
+            // Expiry/removal during an ordinary map load must still update the later ENTITYSELF snapshot.
+            session.SceneLoading = true;
+            await buffs.RemoveAsync(session, session.Buffs.Single(b => b.IsTotemOwned && b.ConfigId == 2500301));
+            Assert.Equal(attack, session.EntityProperties.Single(p => p.Id == 103).Value);
+            session.SceneLoading = false;
+            await buffs.AddStackAsync(session, 2500301, 60000, 990002, 2);
+        });
         await bot.Inbox.WaitAsync(e => e.IsGame(CharacterService.OnePropertyChange), TimeSpan.FromSeconds(10));
 
         await bot.SwitchRoleAsync();
@@ -142,12 +167,5 @@ public sealed class TotemEffectsTests : IAsyncLifetime
             e => e.IsGame(CharacterService.OnePropertyChange) || e.IsGame(BuffService.BuffRemove));
         Assert.DoesNotContain(session.Buffs, b => b.IsTotemOwned);
         Assert.Equal(attack, nextSelf.Property.Single(p => p.Idx == 103).Data);
-    }
-
-    private static string RepoRoot()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null && !Directory.Exists(Path.Combine(dir.FullName, "data", "config"))) dir = dir.Parent;
-        return dir?.FullName ?? throw new DirectoryNotFoundException("repository data/config");
     }
 }

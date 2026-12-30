@@ -6,6 +6,30 @@ namespace Ro3Emu.Tests;
 public sealed class PowerPersistenceTests
 {
     [Fact]
+    public async Task LoginPowerIsConsumedOnceAndCannotCrossAWorkBoundary()
+    {
+        await using var host = await SyntheticHost.StartAsync();
+        await using var bot = await host.InWorldAsync("Alice");
+        var loop = host.Service<GameLoop>();
+        var power = host.Service<PowerService>();
+        await loop.InvokeAsync(async () =>
+        {
+            var session = host.Service<SessionRegistry>().All().Single(s => s.Role?.Name == "Alice");
+            using var gate = await CharacterService.Lock(session);
+            Assert.Null(session.LoginPower);
+            var (total, package) = power.Compute(session);
+            var stale = total.Clone();
+            stale.NormalPower++;
+            session.LoginPower = new(loop.WorkSerial, stale, package);
+            await Task.Yield();
+            await power.LoginAsync(session);
+            Assert.Null(session.LoginPower);
+            Assert.Equal(total, session.Power!.Current);
+            Assert.Equal(package, session.Power.Package);
+        });
+    }
+
+    [Fact]
     public async Task AFailedPowerSaveDoesNotPublishOrReplaceTheCurrentSnapshot()
     {
         await using var host = await SyntheticHost.StartAsync();
@@ -18,7 +42,7 @@ public sealed class PowerPersistenceTests
             using var gate = await CharacterService.Lock(session);
             var before = session.Power;
             var saved = host.Service<RoleStore>().LoadEmblems(session.Role!.Id);
-            session.Emblems.Power = null; // force a record write without changing the computed gameplay score
+            session.Profile.Emblems.Power = null; // force a record write without changing the computed gameplay score
             accounts.BeforeCommitForTest = label =>
             {
                 if (label == "power/record") throw new IOException("Power save failure probe");

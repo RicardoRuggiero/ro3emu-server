@@ -51,19 +51,22 @@ public sealed partial class ScenarioRunner(RunnerOptions options)
         try
         {
             if (options.ServerLocal) server = await LocalServer.StartAsync(options.RepositoryRoot,
-                Path.GetDirectoryName(options.OutputPrefix)!, ct);
+                Path.GetDirectoryName(options.OutputPrefix)!, options.DiskDelayMs, options.Pass, ct);
+            report.DiskDelayMs = options.DiskDelayMs;
+            (report.Pass, report.AgeItems, report.Prefix, report.DenseMap) = (options.Pass, options.AgeItems, options.Prefix, options.DenseMap);
+            (report.AllFarmers, report.PartySize, report.Kits) = (options.AllFarmers, options.PartySize, options.Kits);
             var url = server?.Url ?? options.ServerUrl!;
             report.ServerUrl = url;
             report.ServerDataDir = server?.DataDir;
             report.ServerVersion = server == null ? "UNKNOWN (remote process binary unavailable)" :
                 await LocalBuildBindingAsync(ct);
-            _http = new HttpClient { BaseAddress = new Uri(url), Timeout = TimeSpan.FromSeconds(10) };
+            _http = new HttpClient { BaseAddress = new Uri(url), Timeout = TimeSpan.FromSeconds(Math.Max(1, options.HttpTimeoutSeconds)) };
             string? token = server?.OperatorToken ?? (options.OperatorTokenPath != null
                 ? (await File.ReadAllTextAsync(options.OperatorTokenPath, ct)).Trim() : null);
             if (token != null) _http.DefaultRequestHeaders.Add(Ro3Emu.Server.Http.OperatorToken.Header, token);
             _pem = options.PemPath != null ? await File.ReadAllTextAsync(options.PemPath, ct) :
                 await _http.GetStringAsync("/ro3emu/metrics/public-key", ct);
-            _prefix = "lt" + Guid.NewGuid().ToString("N")[..9];
+            _prefix = options.Prefix ?? "lt" + Guid.NewGuid().ToString("N")[..9];
             var gameOptions = Options.Create(new ServerOptions { GameDataDir = Path.Combine(options.RepositoryRoot, "data") });
             var data = new GameData(gameOptions, NullLogger<GameData>.Instance);
             _world = new WorldData(gameOptions, data, NullLogger<WorldData>.Instance);
@@ -75,7 +78,14 @@ public sealed partial class ScenarioRunner(RunnerOptions options)
             else await PrepareActorsAsync(report, ct);
             if (options.Scenario == "S3") await PrepareS3Async(report, ct);
             if (options.Scenario == "S5") await PrepareSiegeAsync(report, ct);
-            if (server != null) await ResetLocalMetricsAsync(ct);
+            if (options.Scenario == "S8") await PreparePartiesAsync(ct);
+            if (options.Scenario == "S9") await PrepareAutoBattleAsync(ct);
+            if (options.Scenario == "S10") await PrepareProductionAsync(ct);
+            if (options.Scenario == "S10" && options.PartySize > 1)
+                await PreparePartiesAsync(ProductionOrder().Where((_, i) => ProductionFarmer(i)), options.PartySize, ct);
+            // A remote server with the operator token is reset too, so max/peak values do not carry over from setup or an
+            // earlier run on the same instance.
+            if (server != null || options.OperatorTokenPath != null) { await ResetLocalMetricsAsync(ct); report.MetricsResetBeforeScenario = true; }
             report.ServerBefore = await SnapshotAsync(ct);
             foreach (var actor in _actors) actor.BeginMeasurement();
             _measureOffers = true;
@@ -89,6 +99,11 @@ public sealed partial class ScenarioRunner(RunnerOptions options)
                 case "S3": await RunS3Async(report, ct); break;
                 case "S4": await RunS4Async(report, ct); break;
                 case "S5": await RunSiegeAsync([.. _actors], options.DurationSeconds, ct); break;
+                case "S6": await RunFighterTrafficAsync([.. _actors], options.DurationSeconds, ct); break;
+                case "S7": await Task.WhenAll(RunFighterTrafficAsync([.. _actors], options.DurationSeconds, ct), RunRealmChatterAsync([.. _actors], options.DurationSeconds, ct)); break;
+                case "S8": await Task.WhenAll(RunFighterTrafficAsync([.. _actors], options.DurationSeconds, ct, PartyLeader), RunRealmChatterAsync([.. _actors], options.DurationSeconds, ct)); break;
+                case "S9": await RunAutoBattleAsync([.. _actors], options.DurationSeconds, ct); break;
+                case "S10": await RunProductionAsync(options.DurationSeconds, ct); break;
             }
             if (options.Scenario == "S3") await CloseS3Async(report, ct);
             report.ServerAfter = await SnapshotAsync(ct);
@@ -209,13 +224,13 @@ public sealed partial class ScenarioRunner(RunnerOptions options)
             await File.WriteAllTextAsync(options.OutputPrefix + ".json", report.ToJson(), CancellationToken.None);
             await File.WriteAllTextAsync(options.OutputPrefix + ".md", report.ToMarkdown(), CancellationToken.None);
             // Persistence evidence beside the report: the loop's synchronous DB waits by label (C/D 16 work list),
-            // lazy parts, snapshots and backups. Cumulative since server start (not reset with the epoch).
+            // lazy parts, snapshots and backups. Loop waits start over with the metrics reset before the scenario.
             if (options.ServerLocal)
             {
                 if (_persistenceEvidence != null)
                     await File.WriteAllTextAsync(options.OutputPrefix + ".persistence.json", _persistenceEvidence, CancellationToken.None);
                 // Ownership evidence (C/D 15): Realm admissions by origin with queued and held time - every other
-                // reservation waits while one is held. Cumulative since server start.
+                // reservation waits while one is held. Since the metrics reset before the scenario.
                 if (report.ServerAfter?["ownership"] is { } ownership)
                     await File.WriteAllTextAsync(options.OutputPrefix + ".ownership.json",
                         ownership.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), CancellationToken.None);
@@ -597,7 +612,9 @@ public sealed partial class ScenarioRunner(RunnerOptions options)
         catch (Exception e) { attempt.Fail(e); throw; }
     }
 
-    private async Task RunFighterTrafficAsync(BotActor[] actors, int seconds, CancellationToken ct)
+    /// <param name="anchor">Whose position picks the target (S8: the party leader's, so a party fights together).</param>
+    private async Task RunFighterTrafficAsync(BotActor[] actors, int seconds, CancellationToken ct,
+        Func<BotActor, BotActor>? anchor = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         stop.CancelAfter(TimeSpan.FromSeconds(seconds));
@@ -613,7 +630,8 @@ public sealed partial class ScenarioRunner(RunnerOptions options)
                     if (due > clock.Elapsed) await Task.Delay(due - clock.Elapsed, stop.Token);
                     if (slot % 3 == 0) await actor.Sender!.SendAsync(() => actor.Bot.SendGameAsync(MsgId.Heartbeat, new Ping()), stop.Token);
                     var monsters = actor.Reducer.Monsters();
-                    var target = monsters.OrderBy(x => Distance(actor, x)).FirstOrDefault();
+                    var near = anchor?.Invoke(actor) ?? actor;
+                    var target = monsters.OrderBy(x => Distance(near, x)).FirstOrDefault();
                     if (target == null)
                     {
                         var search = _counts.Action("fighter-search"); search.Plan(); search.Offer(); search.Complete(0);
@@ -722,7 +740,8 @@ public sealed partial class ScenarioRunner(RunnerOptions options)
                             {
                                 GuildService.Recommend => GuildRecommendListResp.Parser.ParseFrom(received.Body).Result == 0,
                                 AuctionService.Query => QueryAuctionRes.Parser.ParseFrom(received.Body).AuctionType == AuctionType.World,
-                                TeamService.TeamInviteList => TeamInviteListResp.Parser.ParseFrom(received.Body).Result == 0,
+                                // A bot outside a party is answered NotInParty (TeamService.InviteListAsync): a correct reply, not a refusal.
+                                TeamService.TeamInviteList => TeamInviteListResp.Parser.ParseFrom(received.Body).Result is 0 or ErrorCodes.NotInParty,
                                 31470 => QueryEquipRankRes.Parser.ParseFrom(received.Body) is { Rankid: 0, Itemuid: 0 },
                                 _ => false,
                             };
@@ -895,10 +914,30 @@ public sealed class BotActor(string account, BotClient bot, WorldReducer reducer
     public WorldReducer Reducer { get; } = reducer;
     public BotSendQueue? Sender { get; set; }
     public long RoleId { get; set; }
+    /// <summary>S9: the skill bar of the bot's GM preset, cast in order.</summary>
+    public int[] Bar { get; set; } = [];
+    /// <summary>S9/S10: a cast came back SkillBadState, the usual sign of a dead caster; the next turn asks to revive.</summary>
+    public bool MaybeDead { get => Volatile.Read(ref _maybeDead); set => Volatile.Write(ref _maybeDead, value); }
+    private bool _maybeDead;
+    /// <summary>S10: skills the server just refused (cooldown, conditions, reach), each with the time it is tried again,
+    /// as the client's auto battle only presses a skill whose cooldown is over.</summary>
+    public System.Collections.Concurrent.ConcurrentDictionary<int, long>? RestUntil { get; set; }
+    /// <summary>S10: the career's normal attacks (JobAttackConfig), swung whenever no skill of the bar is ready.</summary>
+    public int[] Attacks { get; set; } = [];
     public long Scene { get; set; }
     public SceneLocation Location => Reducer.Location;
     public int LineNumber => Location.LineNumber;
     public float HomeX { get; set; }
+    /// <summary>Environment.TickCount64 of the farmer's last step (0 before the first).</summary>
+    public long LastStepAt { get; set; }
+    /// <summary>Until when an accepted cast holds the farmer in place (the server's HoldWalk), Environment.TickCount64.</summary>
+    public long HoldUntil { get; set; }
+    /// <summary>The farmer's route to its target over the map's nav grid, the next point first.</summary>
+    public Queue<(float X, float Y, float Z)> Route { get; } = new();
+    private Vec3? _snap;
+    /// <summary>Records where the server moved the farmer; called on the receive path, taken on the farmer's task.</summary>
+    public void SnapTo(Vec3 at) => Interlocked.Exchange(ref _snap, at);
+    public Vec3? TakeSnap() => Interlocked.Exchange(ref _snap, null);
     public float HomeZ { get; set; }
     public float X { get; set; }
     public float Y { get; set; }

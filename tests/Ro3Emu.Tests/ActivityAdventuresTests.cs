@@ -9,6 +9,7 @@ using Ro3Emu.Server;
 using Ro3Emu.Server.Accounts;
 using Ro3Emu.Server.Game;
 using Ro3Emu.Server.Data;
+using Ro3Emu.Server.Data.Config;
 using Ro3Emu.Server.Game.Ownership;
 using Ro3Emu.Server.Maps;
 
@@ -23,6 +24,8 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
     private string _http = "";
     private readonly Dictionary<string, BotClient> _clients = [];
     private readonly FixedClock _clock = new();
+    private int _mapLoops;
+    private bool _threads;
 
     private sealed class FixedClock : TimeProvider
     {
@@ -37,12 +40,14 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         _app = ServerHost.Create([], o =>
         {
             o.DataDir = _dataDir;
-            o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = httpPort;
             o.MicroGatePort = microPort;
             o.GameGatePort = gamePort;
             o.PlayBook = 101;
             o.SeasonStart = "2026-10-05";
+            o.Loops.MapLoops = _mapLoops;
+            o.Loops.Threads = _threads;
         }, _clock);
         await _app.StartAsync();
         _http = $"http://127.0.0.1:{httpPort}";
@@ -52,7 +57,6 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
     {
         await _app.StopAsync();
         await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -88,6 +92,148 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
             Assert.Equal(0, (await Next(bot, MsgId.SceneLoaded, SceneLoadedResp.Parser)).Result);
             await Next(bot, MsgId.EntitySelf, EntitySelf.Parser);
         }
+    }
+
+    [ClientDataFact]
+    public async Task SeasonEveWishIsPaidOnceWhenChosenAtLoginOrByTheOperator()
+    {
+        var window = _app.Services.GetRequiredService<ActivityClock>()
+            .Segments(1011, _clock.GetUtcNow().ToUnixTimeSeconds()).Single();
+        _clock.Set(window.End - 3600); // the gauge is full in the last hour
+        var roles = _app.Services.GetRequiredService<RoleStore>();
+        var registry = _app.Services.GetRequiredService<SessionRegistry>();
+        MailService.Letter[] Letters(long id) => roles.LoadMailbox(id) is { } bytes
+            ? [.. JsonSerializer.Deserialize<MailService.Mailbox>(bytes)!.Letters.Where(m => m.TemplateId == 11450)] : [];
+        async Task<string> Operate(long id)
+        {
+            using var client = new HttpClient();
+            var response = await client.PostAsync($"{_http}/ro3emu/eve-wish?role={id}", Operator.Command(""));
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadAsStringAsync();
+        }
+        async Task<(BotClient Bot, long Id)> Enter(string name)
+        {
+            var bot = await InWorld(name);
+            await Gm(name.ToLowerInvariant(), "!lvl 99");
+            return (bot, registry.All().Single(s => s.Role?.Name == name).Role!.Id);
+        }
+        async Task<int> Wish(BotClient bot, long wish)
+        {
+            await bot.SendGameAsync(NewActivityService.Common, new CommonActivityReq
+            { ActivityId = 117, RequestId = 900 + wish, SeasonEveSelectWish = new SeasonEveSelectWishReq { WishId = wish } });
+            return (await Next(bot, NewActivityService.Common, CommonActivityRes.Parser, r => r.RequestId == 900 + wish)).Result;
+        }
+        // A wish saved by a build that did not pay it.
+        async Task OldWish(long id, long wish)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                var tx = roles.NewTransaction();
+                var state = DBNewActivityInfo.Parser.ParseFrom(roles.LoadNewActivities(id));
+                state.ActivityInfo[117].ActivityParam.SeasonEve.SelectWish = wish;
+                tx.RoleBlob(id, "new_activities", state.ToByteArray());
+                try { await roles.CommitAsync(tx, "test/old-wish"); return; }
+                // The role's own logout save may still be under way.
+                catch (Ro3Emu.Server.Accounts.Persistence.OwnerRevisionConflictException) when (attempt < 50) { await Task.Yield(); }
+            }
+        }
+
+        // On its calendar a realm keeps the original letter at the end: the choice pays nothing.
+        var (dan, danId) = await Enter("Dan");
+        Assert.Equal(0, await Wish(dan, 1));
+        Assert.Empty(Letters(danId));
+        await dan.DisposeAsync();
+        _app.Services.GetRequiredService<NewActivityService>().Adventures.EveWishPaysAtChoiceForTest = true; // OpenContent's rule
+
+        var (alice, aliceId) = await Enter("Alice");
+        Assert.Equal("NoWish", await Operate(aliceId));
+        Assert.Equal(0, await Wish(alice, 3)); // the rolled Blue Card
+        Assert.NotEqual(0, await Wish(alice, 1));
+        Assert.Single(Letters(aliceId).Single().Attachments);
+        Assert.Equal("AlreadyPaid", await Operate(aliceId));
+        await alice.DisposeAsync();
+        await using var aliceAgain = await InWorld("Alice", create: false);
+        Assert.Single(Letters(aliceId));
+
+        var (bob, bobId) = await Enter("Bob");
+        await bob.DisposeAsync();
+        await OldWish(bobId, 1);
+        Assert.Empty(Letters(bobId));
+        await using var bobAgain = await InWorld("Bob", create: false);
+        Assert.Contains(Letters(bobId).Single().Attachments, a => a.Entry == 1254013 && a.Count == 2);
+        Assert.Equal("AlreadyPaid", await Operate(bobId));
+
+        var (carol, carolId) = await Enter("Carol");
+        await carol.DisposeAsync();
+        await OldWish(carolId, 2);
+        string[] both = await Task.WhenAll(Operate(carolId), Operate(carolId));
+        Assert.Contains("Paid", both);
+        Assert.Single(Letters(carolId));
+        await using var carolAgain = await InWorld("Carol", create: false);
+        Assert.Single(Letters(carolId));
+
+        // The end of the cycle pays the thresholds only, not the wish again.
+        _clock.Set(window.End + 1);
+        await _app.Services.GetRequiredService<NewActivityService>()
+            .ReconcileAsync(registry.All().Single(s => s.Role?.Id == carolId));
+        Assert.Single(Letters(carolId));
+        Assert.Contains(JsonSerializer.Deserialize<MailService.Mailbox>(roles.LoadMailbox(carolId)!)!.Letters, m => m.TemplateId == 11451);
+    }
+
+    /// <summary>
+    /// The red dot asks for the shared progress once a minute from every client (LC_SeasonEveRedDotComponent.Update):
+    /// the answer, with a checkpoint due each time, stops no other map's loop.
+    /// </summary>
+    [ClientDataFact]
+    public async Task WithThreadsTheSeasonEvePollParksNoMapLoop()
+    {
+        (_mapLoops, _threads) = (4, true);
+        await _app.StopAsync(); await _app.DisposeAsync(); await InitializeAsync();
+        var window = _app.Services.GetRequiredService<ActivityClock>()
+            .Segments(1011, _clock.GetUtcNow().ToUnixTimeSeconds()).Single();
+        long now = window.Start + 3600;
+        _clock.Set(now);
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        var sessions = _app.Services.GetRequiredService<SessionRegistry>();
+        int Open() => sessions.All().Count(s => s.Activities is { ActivitiesReady: true, SeasonEveOpen: true });
+        async Task Refresh()
+        {
+            foreach (var session in sessions.All())
+                await _app.Services.GetRequiredService<NewActivityService>().ReconcileAsync(session);
+        }
+        Assert.Equal(0, Open()); // the activity opens at level 99
+        await Gm("alice", "!lvl 99"); await Gm("bob", "!lvl 99");
+        await Refresh();
+        Assert.Equal(2, Open());
+        long request = 0;
+        async Task<long> Poll(BotClient bot)
+        {
+            long id = Interlocked.Increment(ref request);
+            await bot.SendGameAsync(NewActivityService.Common, new CommonActivityReq
+            { ActivityId = 117, RequestId = id, SeasonEveGetInfo = new SeasonEveGetGlobalInfoReq() });
+            var answer = await Next(bot, NewActivityService.Common, CommonActivityRes.Parser, r => r.RequestId == id);
+            Assert.Equal(0, answer.Result);
+            return answer.SeasonEveGetInfo.Progress;
+        }
+        long Parks() => JsonSerializer.SerializeToElement(_app.Services.GetRequiredService<GameLoop>().ParkStats)
+            .GetProperty("parks").GetInt64();
+
+        long first = await Poll(alice), last = first, before = Parks();
+        for (int minute = 1; minute <= 10; minute++)
+        {
+            _clock.Set(now + minute * 60);
+            long[] seen = await Task.WhenAll(Poll(alice), Poll(bob));
+            Assert.Equal(seen[0], seen[1]); // one progress for the realm
+            last = seen[0];
+        }
+        long parked = Parks() - before;
+        Assert.True(last > first, $"progress {first} -> {last}");
+        Assert.True(parked <= 2, $"{parked} parks in 20 polls");
+
+        _clock.Set(window.End + 1);
+        await Refresh();
+        Assert.Equal(0, Open());
     }
 
     [ClientDataFact]
@@ -171,7 +317,13 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
             return await Request(bot, r => r.SeasonEvePlayChapter = play);
         }
 
+        // LC_ActivityParser_SeasonEve copies clues into kPendingClueMap: all seven listed, the three found ones true.
+        var registry = _app.Services.GetRequiredService<SessionRegistry>();
+        Dictionary<long, bool> Pending() => new(registry.All().Single(s => s.Role?.Name == "Alice")
+            .Activities.NewActivities!.ActivityInfo[117].ActivityParam.SeasonEve.ChapterInfo[1].Clues);
+        Assert.Equal(Enumerable.Range(1, 7).ToDictionary(c => (long)c, _ => false), Pending());
         await FindFirstThree(alice, "alice");
+        Assert.Equal(Enumerable.Range(1, 7).ToDictionary(c => (long)c, c => c <= 3), Pending());
         Assert.Equal(1, (await Global(bob)).ChapterInfo[1].Clues[1]);
         Assert.NotEqual(0, (await Play(alice, false)).Result);
         Assert.Equal(initial.Progress, (await Global(alice)).Progress);
@@ -214,7 +366,6 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         Assert.NotEqual(0, (await Request(relog, r => r.SeasonEveSelectWish = new SeasonEveSelectWishReq
         { WishId = 2 })).Result);
 
-        var registry = _app.Services.GetRequiredService<SessionRegistry>();
         var roles = _app.Services.GetRequiredService<Ro3Emu.Server.Accounts.RoleStore>();
         long aliceId = registry.All().Single(s => s.Role?.Name == "Alice").Role!.Id;
         long bobId = registry.All().Single(s => s.Role?.Name == "Bob").Role!.Id;
@@ -223,7 +374,7 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         var activities = _app.Services.GetRequiredService<NewActivityService>();
         // The saved Eve cycle settles from its deadline without a client request.
         MailService.Mailbox Box(long id) => System.Text.Json.JsonSerializer.Deserialize<MailService.Mailbox>(roles.LoadMailbox(id)!)!;
-        for (int i = 0; i < 120 && (roles.LoadMailbox(aliceId) is not { } bytes
+        for (int i = 0; i < 120 && (roles.LoadMailbox(aliceId) is not { Length: > 0 } bytes
             || System.Text.Json.JsonSerializer.Deserialize<MailService.Mailbox>(bytes)!.Letters.Count < 2); i++)
             await Task.Delay(25);
         Assert.Equal(2, Box(aliceId).Letters.Count);
@@ -256,6 +407,91 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
     }
 
     [ClientDataFact]
+    public async Task GenesisConchPaysOncePerPlayerAfterTheCastAndSurvivesReconnect()
+    {
+        var seasons = _app.Services.GetRequiredService<SeasonService>();
+        var data = _app.Services.GetRequiredService<GameData>();
+        long start = new SeasonClock(data, seasons.Start, 101, seasons.Zone).Build().StageTimeInfo[101002].StartTime + 60;
+        _clock.Set(start);
+        var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        const int map = 10112, pointId = 150;
+        long uid = NewActivityService.ConchUid(map, pointId);
+        var registry = _app.Services.GetRequiredService<SessionRegistry>();
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        async Task<GameSession> Visit(string account, BotClient bot)
+        {
+            await Gm(account, "!lvl 99");
+            await Gm(account, $"!warp {map}");
+            await Next(bot, GameAoiSink.SyncAoiView, AoIViewChangeData.Parser,
+                view => view.Bases.Any(b => b.Uuid == (ulong)uid && b.EntityTemplateID == 8000002));
+            return registry.All().Single(s => s.Account == account);
+        }
+        var a = await Visit("alice", alice);
+        var b = await Visit("bob", bob);
+        var point = _app.Services.GetRequiredService<WorldData>().Map(map)!.SpawnGroups
+            .SelectMany(g => g.Points).Single(p => p.Id == pointId);
+        async Task Place(GameSession s, float dx = 0) => await loop.InvokeAsync(() =>
+        {
+            s.Position = new Vec3 { X = point.X + dx, Y = point.Y, Z = point.Z };
+            return Task.CompletedTask;
+        });
+        async Task<int> Use(BotClient bot, int action = 7000006, int scene = map)
+        {
+            await bot.SendGameAsync(SceneService.NpcInteraction, new NpcInteractionReq
+            { SceneConfigId = scene, InteractionId = action, NpcUid = uid });
+            return (await Next(bot, SceneService.NpcInteraction, NpcInteractionRsp.Parser)).Result;
+        }
+        static long Notes(GameSession s) => s.Items.Where(i => i.Entry is >= 1113001 and <= 1113007).Sum(i => i.Stack);
+        static long Collected(GameSession s) =>
+            s.Activities.NewActivities!.ActivityInfo[111].ActivityParam.WorldExploration.MapCollect.GetValueOrDefault(map)?.Sum ?? 0;
+        await Place(a, 15);
+        Assert.Equal(ErrorCodes.NpcTooFar, await Use(alice));
+        await Place(a);
+        Assert.NotEqual(0, await Use(alice, scene: 10113));
+        Assert.NotEqual(0, await Use(alice, action: 7000007));
+        long before = Notes(a);
+        Assert.Equal(0, await Use(alice));
+        var cast = await Next(alice, GatheringService.StateChange, InteractChangeNtf.Parser,
+            n => n.DataInfo.EType == InteractInfo.Types.EState.ExploreCollection);
+        Assert.Equal(32001, cast.DataInfo.CollectionInfo.PlayInfo.PlayConfigId);
+        Assert.Equal(ErrorCodes.Cooldown, await Use(alice));
+        Assert.Equal(before, Notes(a));
+        await Place(a, 15);
+        _clock.Set(start + 3);
+        await Next(alice, GatheringService.StateChange, InteractChangeNtf.Parser, n => n.Interrupt);
+        Assert.Equal(0, Collected(a));
+        await Place(a);
+        await Place(b);
+        Assert.Equal(0, await Use(alice));
+        Assert.Equal(0, await Use(bob));
+        _clock.Set(start + 6);
+        foreach (var bot in new[] { alice, bob })
+            await Next(bot, GameAoiSink.SyncAoiView, AoIViewChangeData.Parser, v => v.LeaveAoi.Contains((ulong)uid));
+        Assert.Equal(1, Collected(a));
+        Assert.Equal(1, Collected(b));
+        Assert.Equal(before + 3, Notes(a));
+        Assert.NotEqual(0, await Use(alice));
+        await alice.DisposeAsync();
+        await using var relog = await InWorld("Alice", create: false);
+        await Next(relog, NewActivityService.ActivitySync, DBNewActivityInfoIncrement.Parser);
+        var restored = registry.All().Single(s => s.Account == "alice");
+        Assert.Equal(1, Collected(restored));
+        Assert.Equal(before + 3, Notes(restored));
+        Assert.NotEqual(0, await Use(relog));
+
+        // All seven possible notes occur in the first chapter. Spend one of the notes actually collected.
+        int item = restored.Items.First(i => i.Entry is >= 1113001 and <= 1113007).Entry;
+        var node = Ro3Emu.Server.Data.Config.ExploreNodeConfig.All(data)
+            .Where(n => n.NodeId is >= 1011 and <= 1014).First(n => n.PiecesId.Contains(item));
+        var fill = new WorldExplorationFillPhaseNodeReq
+        { PhaseCfgId = 101, NodeCfgId = node.NodeId, ItemId = item, Position = Array.IndexOf(node.PiecesId, (long)item) + 1 };
+        await relog.SendGameAsync(NewActivityService.Common, new CommonActivityReq { ActivityId = 111, RequestId = 17, FillPhaseNodeReq = fill });
+        Assert.Equal(0, (await Next(relog, NewActivityService.Common, CommonActivityRes.Parser, r => r.RequestId == 17)).Result);
+        Assert.Equal(before + 2, Notes(restored));
+    }
+
+    [ClientDataFact]
     public async Task ExplorationFillConsumesTheConfiguredNoteOnceAndPersistsAcrossReconnect()
     {
         var season = _app.Services.GetRequiredService<SeasonService>();
@@ -284,14 +520,14 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         Assert.Equal(0, success.FillPhaseNodeRes.Err);
         await Next(alice, NewActivityService.WorldExplorationSync, DBWorldExplorationIncrement.Parser,
             m => m.PhaseInfos.ContainsKey(101));
-        Assert.Equal(555, session.NewActivities!.ActivityInfo[111].ActivityParam.WorldExploration.PhaseInfos[101].TotalRate);
+        Assert.Equal(454, session.Activities.NewActivities!.ActivityInfo[111].ActivityParam.WorldExploration.PhaseInfos[101].TotalRate);
 
         fill.RequestId = 2;
         fill.FillPhaseNodeReq.Position = 2;
         fill.FillPhaseNodeReq.ItemId = 1113002;
         await alice.SendGameAsync(NewActivityService.Common, fill);
         Assert.Equal(0, (await Next(alice, NewActivityService.Common, CommonActivityRes.Parser, r => r.RequestId == 2)).Result);
-        Assert.Equal(1111, session.NewActivities.ActivityInfo[111].ActivityParam.WorldExploration.PhaseInfos[101].TotalRate);
+        Assert.Equal(909, session.Activities.NewActivities.ActivityInfo[111].ActivityParam.WorldExploration.PhaseInfos[101].TotalRate);
 
         fill.RequestId = 3;
         await alice.SendGameAsync(NewActivityService.Common, fill);
@@ -322,6 +558,68 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         fill.FillPhaseNodeReq.ItemId = 1113001;
         await relog.SendGameAsync(NewActivityService.Common, fill);
         Assert.NotEqual(0, (await Next(relog, NewActivityService.Common, CommonActivityRes.Parser, r => r.RequestId == 6)).Result);
+    }
+
+    [ClientDataFact]
+    public async Task ExplorationChapterReconcilesOldPercentAndRequiresDeliveredFinalStoryQuest()
+    {
+        const long phaseId = 103, milestone = 2101003;
+        var seasons = _app.Services.GetRequiredService<SeasonService>();
+        var data = _app.Services.GetRequiredService<GameData>();
+        var stage = new SeasonClock(data, seasons.Start, 101, seasons.Zone).Build().StageTimeInfo[101002];
+        _clock.Set(stage.StartTime + 345600 + 60);
+        var alice = await InWorld("Alice");
+        await Gm("alice", "!lvl 99");
+        await QuestProbe.AtAsync(_app, "alice", milestone, 0);
+        long role = _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Account == "alice").Role!.Id;
+        await alice.DisposeAsync();
+        await QuestProbe.OfflineAsync(_app, "alice");
+
+        // An existing character under the previous slot-only formula: 13 notes, all measures filled, no story claims.
+        var roles = _app.Services.GetRequiredService<RoleStore>();
+        var saved = DBNewActivityInfo.Parser.ParseFrom(roles.LoadNewActivities(role)!);
+        var phase = saved.ActivityInfo[111].ActivityParam.WorldExploration.PhaseInfos[phaseId];
+        foreach (var (id, node) in phase.NodeInfos)
+        {
+            var pieces = ExploreNodeConfig.Get(data, id)!.Value.PiecesId;
+            for (int i = 0; i < pieces.Length; i++) node.Items[i + 1] = pieces[i];
+            node.IsFinished = true;
+        }
+        phase.TotalRate = 10000;
+        var oldTasks = DBTaskInfo.Parser.ParseFrom(roles.LoadTasks(role)!);
+        oldTasks.Infos[milestone].Status = TaskState.Finish;
+        oldTasks.Infos[milestone].CompleteNum[0] = 100;
+        var setup = roles.NewTransaction();
+        setup.RoleBlob(role, "new_activities", saved.ToByteArray());
+        setup.RoleBlob(role, "tasks", oldTasks.ToByteArray());
+        await roles.CommitAsync(setup, "test/legacy-exploration");
+
+        await using var relog = await InWorld("Alice", create: false);
+        async Task WaitForRate(int rate)
+        {
+            await Next(relog, NewActivityService.WorldExplorationSync, DBWorldExplorationIncrement.Parser,
+                m => m.PhaseInfos.TryGetValue(phaseId, out var p) && (p.All?.TotalRate == rate || p.Inc?.TotalRate == rate));
+            await QuestProbe.AtAsync(_app, "alice", milestone, rate / 100);
+        }
+        await WaitForRate(8125);
+        var claim = new TaskDeliveryReq { Req = { new TaskDeliverySingleReq { Id = milestone } } };
+        await relog.SendGameAsync(TaskService.TaskDelivery, claim);
+        Assert.Empty((await Next(relog, TaskService.TaskDelivery, TaskDeliveryResp.Parser)).Data);
+
+        await Gm("alice", "!quest done 301004");
+        await WaitForRate(8750);
+        await Gm("alice", "!quest done 301005");
+        await WaitForRate(9375);
+        await Gm("alice", "!quest done 301006"); // first step of measure 1033; its finish quest is 301007
+        await QuestProbe.WaitAsync(_app, "alice", 301007, _ => true, "offered after 301006");
+        await relog.SendGameAsync(TaskService.TaskDelivery, claim);
+        Assert.Empty((await Next(relog, TaskService.TaskDelivery, TaskDeliveryResp.Parser)).Data);
+        await Gm("alice", "!quest done 301007");
+        await WaitForRate(10000);
+        await relog.SendGameAsync(TaskService.TaskDelivery, claim);
+        Assert.Single((await Next(relog, TaskService.TaskDelivery, TaskDeliveryResp.Parser)).Data);
+        await relog.SendGameAsync(TaskService.TaskDelivery, claim);
+        Assert.Empty((await Next(relog, TaskService.TaskDelivery, TaskDeliveryResp.Parser)).Data);
     }
 
     [ClientDataFact]
@@ -372,21 +670,21 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
 
         Assert.NotEqual(0, (await Complete(10102, EJourneyCompleteType.Act, 100)).Result);
         Assert.Equal(0, (await Complete(10101, EJourneyCompleteType.Act, 101)).Result);
-        Assert.True(session.NewActivities!.ActivityInfo[112].ActivityParam.Journey.CurActIds.ContainsKey(10102));
+        Assert.True(session.Activities.NewActivities!.ActivityInfo[112].ActivityParam.Journey.CurActIds.ContainsKey(10102));
         Assert.NotEqual(0, (await Complete(10103, EJourneyCompleteType.Act, 102)).Result);
         Assert.Equal(0, (await Complete(10102, EJourneyCompleteType.Act, 103)).Result);
         var changed = await Next(alice, NewActivityService.Notify, CommonActivityNotify.Parser,
             n => n.ActivityId == 112 && n.JourneyAttrChange?.CompleteId == 10102);
         Assert.Equal(EJourneyCompleteType.Act, changed.JourneyAttrChange.Type);
         Assert.Equal(1, changed.JourneyAttrChange.AttrChange[1]);
-        var afterChoice = session.NewActivities!.ActivityInfo[112].ActivityParam.Journey;
+        var afterChoice = session.Activities.NewActivities!.ActivityInfo[112].ActivityParam.Journey;
         Assert.False(afterChoice.CurActIds.ContainsKey(10103));
         Assert.True(afterChoice.CurActIds.ContainsKey(10104));
         Assert.Equal(101, afterChoice.Attributes[1]);
         Assert.Equal(1, afterChoice.GainCoinCount);
         Assert.Equal(0, (await Complete(10104, EJourneyCompleteType.Act, 104)).Result);
         Assert.Equal(0, (await Complete(101, EJourneyCompleteType.Node, 105)).Result);
-        Assert.True(session.NewActivities!.ActivityInfo[112].ActivityParam.Journey.CompleteNode.ContainsKey(101));
+        Assert.True(session.Activities.NewActivities!.ActivityInfo[112].ActivityParam.Journey.CompleteNode.ContainsKey(101));
         Assert.NotEqual(0, (await Complete(101, EJourneyCompleteType.Node, 106)).Result);
     }
 
@@ -417,7 +715,7 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
             });
             return (await Next(alice, NewActivityService.Common, CommonActivityRes.Parser, r => r.RequestId == requestId)).Result;
         }
-        DBJourneyInfo State() => session.NewActivities!.ActivityInfo[112].ActivityParam.Journey;
+        DBJourneyInfo State() => session.Activities.NewActivities!.ActivityInfo[112].ActivityParam.Journey;
         async Task ResolveEvent()
         {
             var config = _app.Services.GetRequiredService<Ro3Emu.Server.Data.GameData>();
@@ -505,25 +803,25 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
             session.Progress!.Level = 999; // The authored Journey gate, as in the other Journey fixtures.
             roles.SaveProgress(session.Role!.Id, session.Progress); // The economic receipt verifies its durable starting level.
             await _app.Services.GetRequiredService<NewActivityService>().ReconcileAsync(session);
-            var state = session.NewActivities!.Clone();
+            var state = session.Activities.NewActivities!.Clone();
             var activity = state.ActivityInfo[112];
             var journey = activity.ActivityParam.Journey;
             journey.CurNodeId = 107;
             journey.CurActIds.Clear(); journey.CurActIds[10114] = true;
             journey.CompleteAct.Remove(10114);
             roles.SaveNewActivities(session.Role!.Id, state.ToByteArray());
-            session.NewActivities = state;
+            session.Activities.NewActivities = state;
             // A frozen delivery fixture supplies the same durable marker as the dungeon recipient plan.
-            session.Dungeons!.PendingJourney[source] = new DungeonService.JourneyVictory(source,
+            session.Instances.Dungeons!.PendingJourney[source] = new DungeonService.JourneyVictory(source,
                 8100004, 10114, 107, activity.CurStartTime, activity.CurEndTime, activity.Playbook);
-            roles.SaveDungeons(session.Role.Id, JsonSerializer.SerializeToUtf8Bytes(session.Dungeons));
+            roles.SaveDungeons(session.Role.Id, JsonSerializer.SerializeToUtf8Bytes(session.Instances.Dungeons));
         }));
         FixtureSql.Execute(accounts, "CREATE TRIGGER fail_journey_receipt BEFORE INSERT ON operation_receipt WHEN NEW.command_kind='cd13e/journey-victory' BEGIN SELECT RAISE(ABORT,'journey rollback'); END");
         try
         {
             await loop.InvokeAsync(() => dungeons.DeliverJourneyPendingAsync(session));
-            Assert.Contains(source, session.Dungeons!.PendingJourney.Keys);
-            Assert.False(session.NewActivities!.ActivityInfo[112].ActivityParam.Journey.CompleteAct.ContainsKey(10114));
+            Assert.Contains(source, session.Instances.Dungeons!.PendingJourney.Keys);
+            Assert.False(session.Activities.NewActivities!.ActivityInfo[112].ActivityParam.Journey.CompleteAct.ContainsKey(10114));
             Assert.Contains(source, JsonSerializer.Deserialize<DungeonService.State>(roles.LoadDungeons(session.Role!.Id)!)!.PendingJourney.Keys);
         }
         finally { FixtureSql.Execute(accounts, "DROP TRIGGER fail_journey_receipt"); }
@@ -533,15 +831,15 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
             "journey continuation reload fixture", [ReservationKey.Realm], session, async () =>
         {
             // Reload both consumers from their durable snapshots before retrying the source.
-            session.Dungeons = JsonSerializer.Deserialize<DungeonService.State>(roles.LoadDungeons(session.Role!.Id)!)!;
-            session.NewActivities = DBNewActivityInfo.Parser.ParseFrom(roles.LoadNewActivities(session.Role.Id)!);
+            session.Instances.Dungeons = JsonSerializer.Deserialize<DungeonService.State>(roles.LoadDungeons(session.Role!.Id)!)!;
+            session.Activities.NewActivities = DBNewActivityInfo.Parser.ParseFrom(roles.LoadNewActivities(session.Role.Id)!);
             if (expiresBeforeRecovery) await _app.Services.GetRequiredService<NewActivityService>().ReconcileAsync(session);
             await dungeons.DeliverJourneyPendingAsync(session);
             await dungeons.DeliverJourneyPendingAsync(session);
         }));
         Assert.Null(recoveryFailure);
-        Assert.Empty(session.Dungeons!.PendingJourney);
-        Assert.True(session.NewActivities!.ActivityInfo[112].ActivityParam.Journey.CompleteAct.ContainsKey(10114));
+        Assert.Empty(session.Instances.Dungeons!.PendingJourney);
+        Assert.True(session.Activities.NewActivities!.ActivityInfo[112].ActivityParam.Journey.CompleteAct.ContainsKey(10114));
         Assert.Empty(JsonSerializer.Deserialize<DungeonService.State>(roles.LoadDungeons(session.Role!.Id)!)!.PendingJourney);
         using var db = accounts.Open(); using var command = db.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM operation_receipt WHERE command_kind='cd13e/journey-victory'";
@@ -578,9 +876,8 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         var loop = _app.Services.GetRequiredService<GameLoop>();
         var owners = _app.Services.GetRequiredService<Ro3Emu.Server.Game.Ownership.OwnerRegistry>();
         var combat = _app.Services.GetRequiredService<CombatService>();
-        var award = combat.Killed.Single(h => h.Target is NewActivityService);
-        var monster = _app.Services.GetRequiredService<Ro3Emu.Server.Maps.World>().Map(session.WorldScene)
-            .Units.OfType<Ro3Emu.Server.Maps.MonsterUnit>().First();
+        var award = combat.Killed.Handlers.Single(h => h.Target is AdventureActivityService);
+        var monster = await SpawnDugAsync(session);
         long guid = session.Items.Single(i => i.Entry == 1112001).Guid;
         var deferred = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task kill = Task.CompletedTask;
@@ -595,7 +892,7 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
                 {
                     Assert.True(session.StateLock.Wait(0));
                     stateHeld = true;
-                    session.ActivityRuntime.AdventureTreasure = new AdventureTreasureCursor
+                    session.Activities.ActivityRuntime.AdventureTreasure = new AdventureTreasureCursor
                     { PendingMonsterUid = monster.Uid, PendingMonsterAward = 100001, GroupId = 1 };
                     owners.DeferredForTest = origin => { if (origin == "dispatcher") deferred.TrySetResult(); };
                 }
@@ -609,9 +906,9 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
             session.StateLock.Release(); stateHeld = false;
             await kill.WaitAsync(Wait);
             Assert.Equal(0, (await Next(alice, CharacterService.ItemUse, ItemUseResp.Parser)).Result);
-            Assert.DoesNotContain(session.Items, i => i.Guid == guid);
-            Assert.True(session.ActivityRuntime.AdventureTreasure.PointId > 0);
-            Assert.Equal(0, session.ActivityRuntime.AdventureTreasure.PendingMonsterAward);
+            Assert.Contains(session.Items, i => i.Guid == guid); // the dig spends it
+            Assert.True(session.Activities.ActivityRuntime.AdventureTreasure.PointId > 0);
+            Assert.Equal(0, session.Activities.ActivityRuntime.AdventureTreasure.PendingMonsterAward);
         }
         finally
         {
@@ -621,81 +918,274 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         }
     }
 
-    [ClientDataFact]
-    public async Task TreasureMapCreatesAnInteractableHuntAndConsumesOnlyOnce()
+    /// <summary>Reads a map, follows it to its point (another map if need be), digs once: the dig spends the map, a dig
+    /// from afar is the client's TooFar event, and the cleared cursor follows the dig's event.</summary>
+    private async Task<(GameSession Session, long Point)> HuntAsync(BotClient alice, int maps)
     {
         var window = _app.Services.GetRequiredService<ActivityClock>()
             .Segments(1017, _clock.GetUtcNow().ToUnixTimeSeconds()).Single();
         _clock.Set(window.Start + 60);
-        await using var alice = await InWorld("Alice");
         await Gm("alice", "!lvl 99");
-        await Gm("alice", "!item 1112001 2");
-        var session = _app.Services.GetRequiredService<SessionRegistry>().All()
-            .Single(s => s.Role?.Name == "Alice");
-        long guid = session.Items.Single(i => i.Entry == 1112001).Guid;
+        await Gm("alice", $"!item 1112001 {maps}");
+        var session = _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Role?.Name == "Alice");
+        long guid = session.Items.Single(i => i.Entry == 1112001).Guid, from = session.SceneEntry;
         await alice.SendGameAsync(CharacterService.ItemUse, new ItemUseReq { ItemGuid = guid, ItemCount = 1 });
         Assert.Equal(0, (await Next(alice, CharacterService.ItemUse, ItemUseResp.Parser)).Result);
         var cursor = await Next(alice, 5064, DBTreasureInfoIncrement.Parser, i => i.PointId > 0);
-        Assert.True(cursor.PointId > 0);
-
+        Assert.Equal(maps, session.Items.Single(i => i.Guid == guid).Stack); // read, not spent
         var target = _app.Services.GetRequiredService<SceneService>().TreasurePoint(cursor.PointId);
         Assert.NotNull(target);
-        Assert.Equal(session.SceneEntry, target.Value.Scene);
-        string x = target.Value.Position.X.ToString(CultureInfo.InvariantCulture);
-        string z = target.Value.Position.Z.ToString(CultureInfo.InvariantCulture);
-        await Gm("alice", $"!jump {x} {z}");
-        await alice.SendGameAsync(SceneService.NpcInteraction, new NpcInteractionReq
-        {
-            NpcUid = SceneService.TreasureUidPrefix | session.Role!.Id, InteractionId = 21070002,
-        });
-        var interaction = await Next(alice, SceneService.NpcInteraction, NpcInteractionRsp.Parser);
-        Assert.Equal(0, interaction.Result);
-        var eventResult = await Next(alice, 83251, TreasureEventNotify.Parser);
-        Assert.Contains((int)eventResult.Type, new[] { 1, 4, 5 });
+        if (target.Value.Scene != from) await FollowTripAsync(alice, target.Value.Scene); // the map takes its reader there
+        Assert.Equal(target.Value.Scene, session.SceneEntry);
+        return (session, cursor.PointId);
+    }
 
-        await alice.SendGameAsync(SceneService.NpcInteraction, new NpcInteractionReq
-        {
-            NpcUid = SceneService.TreasureUidPrefix | session.Role.Id, InteractionId = 21070002,
-        });
+    /// <summary>The client side of a server-sent scene change: 70010, then 30005 and the EntitySelf.</summary>
+    private static async Task FollowTripAsync(BotClient bot, long scene)
+    {
+        var change = await Next(bot, MsgId.SwitchSceneLine, SwitchSceneLineResp.Parser, c => c.SceneEntry == scene);
+        await bot.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = change.SceneEntry });
+        Assert.Equal(0, (await Next(bot, MsgId.SceneLoaded, SceneLoadedResp.Parser)).Result);
+        await Next(bot, MsgId.EntitySelf, EntitySelf.Parser);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> done)
+    {
+        for (var end = DateTime.UtcNow + Wait; !done(); await Task.Yield())
+            Assert.True(DateTime.UtcNow < end, "condition not reached");
+    }
+
+    [ClientDataFact]
+    public async Task TreasureMapCreatesAnInteractableHuntAndConsumesOnlyOnce()
+    {
+        await using var alice = await InWorld("Alice");
+        var (session, point) = await HuntAsync(alice, 2);
+        var target = _app.Services.GetRequiredService<SceneService>().TreasurePoint(point)!.Value;
+        var dig = new NpcInteractionReq { NpcUid = SceneService.TreasureUidPrefix | session.Role!.Id, InteractionId = 21070002 };
+
+        // Out of reach: the client's TooFar event, and the hunt goes on.
+        string far = (target.Position.X + 30).ToString(CultureInfo.InvariantCulture), z = target.Position.Z.ToString(CultureInfo.InvariantCulture);
+        await Gm("alice", $"!jump {far} {z}");
+        await alice.SendGameAsync(SceneService.NpcInteraction, dig);
+        var tooFar = await Next(alice, 83251, TreasureEventNotify.Parser);
+        Assert.Equal(ETreasureEventNum.TooFar, tooFar.Type);
+        Assert.True(tooFar.Param.Single() >= 30); // the meters for "Distance to the Treasure: ${1} meters"
+        Assert.Equal(0, (await Next(alice, SceneService.NpcInteraction, NpcInteractionRsp.Parser)).Result);
+        Assert.Equal(point, session.Activities.ActivityRuntime.AdventureTreasure.PointId);
+
+        string x = target.Position.X.ToString(CultureInfo.InvariantCulture);
+        await Gm("alice", $"!jump {x} {z}");
+        await alice.SendGameAsync(SceneService.NpcInteraction, dig);
+        Assert.Equal(0, (await Next(alice, SceneService.NpcInteraction, NpcInteractionRsp.Parser, i => i.Result == 0)).Result);
+        var eventResult = await Next(alice, 83251, TreasureEventNotify.Parser, e => (int)e.Type is 1 or 4 or 5);
+        Assert.Contains((int)eventResult.Type, new[] { 1, 4, 5 });
+        await Next(alice, 5064, DBTreasureInfoIncrement.Parser, i => i.PointId == 0); // the cleared cursor
+        // ...after the dig's event: a cursor with no point first would end the hunt before its chest.
+        var wire = alice.Inbox.Snapshot().ToList();
+        Assert.True(wire.FindLastIndex(e => e.IsGame(83251)) < wire.FindLastIndex(e => e.IsGame(5064)));
+        Assert.Equal(1, session.Items.Single(i => i.Entry == 1112001).Stack); // the dig spent one map
+        // Total Treasure Hunts: GenericStageRewardsConfig type 8 _iItem 130401, enum_CurrencyType.SeasonTreasure.
+        Assert.Equal(1, _app.Services.GetRequiredService<CharacterService>().CountOf(session, 130401));
+
+        await alice.SendGameAsync(SceneService.NpcInteraction, dig);
         Assert.NotEqual(0, (await Next(alice, SceneService.NpcInteraction, NpcInteractionRsp.Parser,
             i => i.Result != 0)).Result);
     }
 
     [ClientDataFact]
-    public async Task TreasureMapStartsOnlyWhereTheClientCanPathToItsPoint()
+    public async Task TreasureMapLeadsToItsPointFromAnyMapAndReadingItAgainResumes()
+    {
+        await using var alice = await InWorld("Alice");
+        // Prontera has no TreasureHuntMapPointConfig row: the map is read there too and takes its reader to the point.
+        await Gm("alice", "!warp 10100");
+        var (session, point) = await HuntAsync(alice, 2);
+        Assert.NotEqual(10100, session.SceneEntry);
+        long guid = session.Items.Single(i => i.Entry == 1112001).Guid;
+
+        // Back in Prontera, the open hunt resumes: same point, the trip again, nothing spent.
+        await Gm("alice", "!warp 10100");
+        using var whole = alice.Inbox.Expect(e => e.IsGame(5064) && DBTreasureInfoIncrement.Parser.ParseFrom(e.Body).PointId == point);
+        await alice.SendGameAsync(CharacterService.ItemUse, new ItemUseReq { ItemGuid = guid, ItemCount = 1 });
+        Assert.Equal(0, (await Next(alice, CharacterService.ItemUse, ItemUseResp.Parser, r => r.ItemGuid == guid)).Result);
+        await whole.WaitAsync(Wait); // whole again, though unchanged
+        long scene = _app.Services.GetRequiredService<SceneService>().TreasurePoint(point)!.Value.Scene;
+        await FollowTripAsync(alice, scene);
+        Assert.Equal(point, session.Activities.ActivityRuntime.AdventureTreasure.PointId);
+        Assert.Equal(2, session.Items.Single(i => i.Guid == guid).Stack);
+    }
+
+    /// <summary>A dug monster lost to a restart comes back only on its own map, where it was dug up: never in a town
+    /// (#782: a Drake stood at Prontera's arrival point).</summary>
+    [ClientDataFact]
+    public async Task ALostDugMonsterComesBackOnlyOnItsOwnMap()
+    {
+        await using var alice = await InWorld("Alice");
+        var adventure = _app.Services.GetRequiredService<AdventureActivityService>();
+        var scenes = _app.Services.GetRequiredService<SceneService>();
+        var world = _app.Services.GetRequiredService<Ro3Emu.Server.Maps.World>();
+        adventure.TreasureOutcomeForTest = 4; // TreasureHuntResultRateConfig 4: an elite
+        try
+        {
+            var (session, point) = await HuntAsync(alice, 1);
+            var target = scenes.TreasurePoint(point)!.Value;
+            await Gm("alice", $"!jump {target.Position.X.ToString(CultureInfo.InvariantCulture)} {target.Position.Z.ToString(CultureInfo.InvariantCulture)}");
+            await alice.SendGameAsync(SceneService.NpcInteraction, new NpcInteractionReq
+            {
+                NpcUid = SceneService.TreasureUidPrefix | session.Role!.Id, InteractionId = 21070002,
+            });
+            await Next(alice, 83251, TreasureEventNotify.Parser, e => e.Type == ETreasureEventNum.Monster);
+            var cursor = session.Activities.ActivityRuntime.AdventureTreasure;
+            Assert.Equal(target.Scene, cursor.PendingMonsterScene);
+            var dug = world.AllUnits().OfType<Ro3Emu.Server.Maps.MonsterUnit>().Single(m => m.Uid == cursor.PendingMonsterUid);
+            Assert.Equal(session.Role!.Id, dug.TreasureOwner);
+            long namesake = 0;
+            await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(async () =>
+            {
+                await scenes.RemoveTreasureMonsterAsync(dug); // as a restart loses it
+                // and gives its uid to an ordinary monster: that one does not stand in for the dug one
+                var ordinary = await _app.Services.GetRequiredService<MonsterService>().SpawnSingleAsync(session.SceneEntry,
+                    dug.Template.NpcId, new MapPoint(dug.X, dug.Y, dug.Z, 0), treasureOwner: session.Role!.Id + 1); // another player's dig
+                Assert.NotNull(ordinary);
+                namesake = ordinary.Uid;
+                session.Activities.ActivityRuntime.AdventureTreasure.PendingMonsterUid = namesake;
+            });
+
+            Ro3Emu.Server.Maps.MonsterUnit[] Again() => [.. world.AllUnits().OfType<Ro3Emu.Server.Maps.MonsterUnit>()
+                .Where(m => m.Template.NpcId == dug.Template.NpcId && m.Uid != dug.Uid && m.Uid != namesake && !m.Dead)];
+            await Gm("alice", "!warp 10100"); // Prontera: nothing comes back there
+            Assert.Empty(Again());
+            await Gm("alice", $"!warp {target.Scene}"); // its own map: it comes back where it was dug up
+            // Beside the dig spot (the warp lands at the map's arrival point, out of view), it is in sight.
+            await Gm("alice", $"!jump {target.Position.X.ToString(CultureInfo.InvariantCulture)} {target.Position.Z.ToString(CultureInfo.InvariantCulture)}");
+            await Next(alice, GameAoiSink.SyncAoiView, AoIViewChangeData.Parser, view => view.Bases.Any(u => u.Uuid != (ulong)dug.Uid
+                && (long)u.Uuid != namesake && (long)u.Uuid == session.Activities.ActivityRuntime.AdventureTreasure.PendingMonsterUid));
+            var again = Assert.Single(Again());
+            Assert.Equal(session.Role!.Id, again.TreasureOwner);
+            Assert.Equal(target.Scene, again.WorldScene);
+            Assert.True(MonsterService.Distance(again.X, again.Z, target.Position.X, target.Position.Z) < 3);
+        }
+        finally { adventure.TreasureOutcomeForTest = null; }
+    }
+
+    /// <summary>A dug elite carries its hunt point (custom data 105) and its kill answers ContinueDig.</summary>
+    [ClientDataFact]
+    public async Task ADugMonsterCarriesItsPointAndItsKillLetsTheHuntContinue()
+    {
+        await using var alice = await InWorld("Alice");
+        var adventure = _app.Services.GetRequiredService<AdventureActivityService>();
+        adventure.TreasureOutcomeForTest = 4; // TreasureHuntResultRateConfig 4: an elite
+        try
+        {
+            var (session, point) = await HuntAsync(alice, 1);
+            var target = _app.Services.GetRequiredService<SceneService>().TreasurePoint(point)!.Value;
+            await Gm("alice", $"!jump {target.Position.X.ToString(CultureInfo.InvariantCulture)} {target.Position.Z.ToString(CultureInfo.InvariantCulture)}");
+            await alice.SendGameAsync(SceneService.NpcInteraction, new NpcInteractionReq
+            {
+                NpcUid = SceneService.TreasureUidPrefix | session.Role!.Id, InteractionId = 21070002,
+            });
+            Assert.Equal(ETreasureEventNum.Monster, (await Next(alice, 83251, TreasureEventNotify.Parser,
+                e => e.Type == ETreasureEventNum.Monster)).Type);
+            long uid = session.Activities.ActivityRuntime.AdventureTreasure.PendingMonsterUid;
+            var monster = _app.Services.GetRequiredService<Ro3Emu.Server.Maps.World>().AllUnits()
+                .OfType<Ro3Emu.Server.Maps.MonsterUnit>().Single(m => m.Uid == uid);
+            Assert.Contains(monster.CustomData, c => c.Id == 105 && c.CustomParam.LongParam == point);
+
+            var loop = _app.Services.GetRequiredService<GameLoop>();
+            var owners = _app.Services.GetRequiredService<Ro3Emu.Server.Game.Ownership.OwnerRegistry>();
+            var award = _app.Services.GetRequiredService<CombatService>().Killed.Handlers.Single(h => h.Target is AdventureActivityService);
+            await loop.InvokeAsync(() => loop.TrackAsync("treasure kill", () => owners.RunRuntimeAsync("treasure kill", () => award(session, monster))));
+            Assert.Equal(ETreasureEventNum.ContinueDig, (await Next(alice, 83251, TreasureEventNotify.Parser,
+                e => e.Type == ETreasureEventNum.ContinueDig)).Type);
+            Assert.Equal(0, session.Activities.ActivityRuntime.AdventureTreasure.PendingMonsterAward);
+        }
+        finally { adventure.TreasureOutcomeForTest = null; }
+    }
+
+    /// <summary>A dig on another public line spawns its monster there, where its player stands.</summary>
+    [ClientDataFact]
+    public async Task ADugMonsterStandsOnItsDiggersLine()
+    {
+        await using var alice = await InWorld("Alice");
+        var adventure = _app.Services.GetRequiredService<AdventureActivityService>();
+        var scenes = _app.Services.GetRequiredService<SceneService>();
+        adventure.TreasureOutcomeForTest = 4; // TreasureHuntResultRateConfig 4: an elite
+        try
+        {
+            var (session, point) = await HuntAsync(alice, 1);
+            var target = scenes.TreasurePoint(point)!.Value;
+            var loop = _app.Services.GetRequiredService<GameLoop>();
+            await WaitUntilAsync(() => session.Handoff == null && !session.SceneLoading);
+            Assert.True(await loop.InvokeAsync(() => scenes.EnterSceneAsync(session, target.Scene, at: target.Position, createLine: true)));
+            await FollowTripAsync(alice, target.Scene);
+            Assert.Equal(2, session.LineNumber);
+            await alice.SendGameAsync(SceneService.NpcInteraction, new NpcInteractionReq
+            {
+                NpcUid = SceneService.TreasureUidPrefix | session.Role!.Id, InteractionId = 21070002,
+            });
+            await Next(alice, 83251, TreasureEventNotify.Parser, e => e.Type == ETreasureEventNum.Monster);
+            long uid = session.Activities.ActivityRuntime.AdventureTreasure.PendingMonsterUid;
+            var dug = _app.Services.GetRequiredService<World>().AllUnits().OfType<MonsterUnit>().Single(m => m.Uid == uid);
+            Assert.Equal(session.RuntimeMap, dug.RuntimeMap);
+
+            // Not on a line that has been retired, and not into a private instance of the map.
+            await loop.InvokeAsync(async () =>
+            {
+                session.LineNumber = 9;
+                Assert.Null(await scenes.SpawnTreasureMonsterAsync(session, dug.Template.NpcId, target.Position));
+                session.LineNumber = 2;
+                session.InstanceId = 1;
+                Assert.Null(await scenes.SpawnTreasureMonsterAsync(session, dug.Template.NpcId, target.Position));
+                session.InstanceId = 0;
+            });
+        }
+        finally { adventure.TreasureOutcomeForTest = null; }
+    }
+
+    /// <summary>A kill pays a waiting dig only when a dig spawned the monster: a field monster that has the pending uid pays
+    /// nothing, and a dug one pays whatever its NPC is, also one TreasureHuntMonsterRewardConfig no longer lists (a restored
+    /// fight respawns the NPC its cursor saved, after a config update may have replaced it).</summary>
+    [ClientDataFact]
+    public async Task OnlyADugMonsterPaysItsDigWhateverTheRewardTableListsNow()
     {
         var window = _app.Services.GetRequiredService<ActivityClock>()
             .Segments(1017, _clock.GetUtcNow().ToUnixTimeSeconds()).Single();
         _clock.Set(window.Start + 60);
         await using var alice = await InWorld("Alice");
-        await Gm("alice", "!lvl 99");
-        await Gm("alice", "!item 1112001 2");
+        await alice.Inbox.WaitAsync(e => e.IsGame(GuildService.SceneGuildId), Wait);
         var session = _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Role?.Name == "Alice");
-        long guid = session.Items.Single(i => i.Entry == 1112001).Guid;
-        async Task<int> Use()
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        var owners = _app.Services.GetRequiredService<Ro3Emu.Server.Game.Ownership.OwnerRegistry>();
+        var award = _app.Services.GetRequiredService<CombatService>().Killed.Handlers.Single(h => h.Target is AdventureActivityService);
+        var digNpcs = TreasureHuntMonsterRewardConfig.All(_app.Services.GetRequiredService<GameData>())
+            .Select(r => r.MonsterArray is [[var npc, ..], ..] ? npc : 0).ToHashSet();
+        var field = _app.Services.GetRequiredService<World>().Map(session.WorldScene)
+            .Units.OfType<MonsterUnit>().First(m => !digNpcs.Contains(m.Template.NpcId));
+        Task Kill(MonsterUnit dead) => loop.InvokeAsync(() =>
         {
-            await alice.SendGameAsync(CharacterService.ItemUse, new ItemUseReq { ItemGuid = guid, ItemCount = 1 });
-            return (await Next(alice, CharacterService.ItemUse, ItemUseResp.Parser)).Result;
-        }
+            session.Activities.ActivityRuntime.AdventureTreasure = new AdventureTreasureCursor
+            { PendingMonsterUid = dead.Uid, PendingMonsterAward = 100001, GroupId = 1 };
+            return loop.TrackAsync("treasure kill", () => owners.RunRuntimeAsync("treasure kill", () => award(session, dead)));
+        });
+        await Kill(field);
+        Assert.Equal(100001, session.Activities.ActivityRuntime.AdventureTreasure.PendingMonsterAward); // not dug: still waiting
+        await Kill(await SpawnDugAsync(session, field, session.Role!.Id + 1));
+        Assert.Equal(100001, session.Activities.ActivityRuntime.AdventureTreasure.PendingMonsterAward); // another player's dig
+        var dug = await SpawnDugAsync(session, field);
+        Assert.DoesNotContain(dug.Template.NpcId, digNpcs);
+        await Kill(dug);
+        Assert.Equal(0, session.Activities.ActivityRuntime.AdventureTreasure.PendingMonsterAward); // dug: paid
+    }
 
-        // Prontera has no TreasureHuntMapPointConfig row. LC_System_SeasonTreasure.StartHunt paths only on the current map.
-        await Gm("alice", "!warp 10100");
-        Assert.Equal(ErrorCodes.TreasurePointNotOnMap, await Use());
-        Assert.Equal(0, session.ActivityRuntime.AdventureTreasure.PointId);
-        Assert.Equal(2, session.Items.Single(i => i.Guid == guid).Stack);
-
-        await Gm("alice", "!warp 10110");
-        Assert.Equal(0, await Use());
-        long point = session.ActivityRuntime.AdventureTreasure.PointId;
-        var target = _app.Services.GetRequiredService<SceneService>().TreasurePoint(point);
-        Assert.Equal(10110, target!.Value.Scene);
-
-        // ItemUseResp has no parameter, so a parameterized text would show its raw placeholder.
-        Assert.Equal(ErrorCodes.ItemCannotBeUsed, await Use());
-        await Gm("alice", "!warp 10100");
-        Assert.Equal(ErrorCodes.TreasurePointNotOnMap, await Use());
-        Assert.Equal(point, session.ActivityRuntime.AdventureTreasure.PointId);
-        Assert.Equal(1, session.Items.Single(i => i.Guid == guid).Stack);
+    /// <summary>A dig's spawn (flagged at birth, as SceneService.SpawnTreasureMonsterAsync makes it) of a field monster's NPC
+    /// beside it on the session's map.</summary>
+    private async Task<MonsterUnit> SpawnDugAsync(GameSession session, MonsterUnit? like = null, long? owner = null)
+    {
+        like ??= _app.Services.GetRequiredService<World>().Map(session.WorldScene).Units.OfType<MonsterUnit>().First();
+        var monsters = _app.Services.GetRequiredService<MonsterService>();
+        var dug = await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(() => monsters.SpawnSingleAsync(session.SceneEntry,
+            like.Template.NpcId, new MapPoint(like.X, like.Y, like.Z, 0), treasureOwner: owner ?? session.Role!.Id));
+        Assert.NotNull(dug);
+        return dug;
     }
 
     [ClientDataFact]
@@ -728,7 +1218,7 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
     }
 
     [ClientDataFact]
-    public async Task RareTreasureMapHuntsOnTheCurrentMapToo()
+    public async Task RareTreasureMapStartsAHuntToo()
     {
         var window = _app.Services.GetRequiredService<ActivityClock>()
             .Segments(1017, _clock.GetUtcNow().ToUnixTimeSeconds()).Single();
@@ -741,8 +1231,8 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         await alice.SendGameAsync(CharacterService.ItemUse, new ItemUseReq
         { ItemGuid = session.Items.Single(i => i.Entry == 1112002).Guid, ItemCount = 1 });
         Assert.Equal(0, (await Next(alice, CharacterService.ItemUse, ItemUseResp.Parser)).Result);
-        var target = _app.Services.GetRequiredService<SceneService>().TreasurePoint(session.ActivityRuntime.AdventureTreasure.PointId);
-        Assert.Equal(10110, target!.Value.Scene);
+        Assert.NotNull(_app.Services.GetRequiredService<SceneService>().TreasurePoint(session.Activities.ActivityRuntime.AdventureTreasure.PointId));
+        Assert.Equal(1, session.Items.Single(i => i.Entry == 1112002).Stack);
     }
 
     [ClientDataFact]
@@ -777,7 +1267,7 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         await alice.SendGameAsync(CharacterService.ItemUse, new ItemUseReq { ItemGuid = guid, ItemCount = 1 });
         Assert.Equal(ErrorCodes.ItemMissing, (await Next(alice, CharacterService.ItemUse, ItemUseResp.Parser)).Result);
         Assert.Equal(2, session.Items.Single(i => i.Guid == guid).Stack);
-        Assert.Equal(0, session.ActivityRuntime.AdventureTreasure.PointId);
+        Assert.Equal(0, session.Activities.ActivityRuntime.AdventureTreasure.PointId);
 
         int observations = 0;
         bool firstHookSawCommit = false;
@@ -786,13 +1276,14 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         {
             // StateChanged also reports queued quest/activity grants; inspect the shortcut's dispatcher callback.
             if (!ReferenceEquals(changed, session) || owners.Current?.Origin != "dispatcher" || ++observations != 1) return;
-            firstObservation = $"origin={owners.Current.Origin}, point={session.ActivityRuntime.AdventureTreasure.PointId}, stack={session.Items.Single(i => i.Guid == guid).Stack}, "
-                + $"cooldown={session.ItemCds.GetValueOrDefault(1112001)}, bag={session.BagState.Info.ItemCds?.Data.GetValueOrDefault(1112001)}";
-            firstHookSawCommit = session.ActivityRuntime.AdventureTreasure.PointId > 0
-                && session.Items.Single(i => i.Guid == guid).Stack == 1
-                && session.ItemCds.GetValueOrDefault(1112001) > 0
-                && session.ItemCds[1112001] == session.BagState.Info.ItemCds?.Data.GetValueOrDefault(1112001);
+            firstObservation = $"origin={owners.Current.Origin}, point={session.Activities.ActivityRuntime.AdventureTreasure.PointId}, stack={session.Items.Single(i => i.Guid == guid).Stack}, "
+                + $"cooldown={session.Combat.ItemCds.GetValueOrDefault(1112001)}, bag={session.Profile.BagState.Info.ItemCds?.Data.GetValueOrDefault(1112001)}";
+            firstHookSawCommit = session.Activities.ActivityRuntime.AdventureTreasure.PointId > 0
+                && session.Items.Single(i => i.Guid == guid).Stack == 2 // read, not spent: the dig spends it
+                && session.Combat.ItemCds.GetValueOrDefault(1112001) > 0
+                && session.Combat.ItemCds[1112001] == session.Profile.BagState.Info.ItemCds?.Data.GetValueOrDefault(1112001);
         }
+        IDisposable? observeSub = null;
         await FixtureOwned("treasure shortcut active fixture", () =>
         {
             var item = session.Items.Single(i => i.Guid == guid);
@@ -803,7 +1294,7 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
             var row = System.Text.Json.Nodes.JsonNode.Parse(table["1112001"].GetRawText())!;
             row["_iCD"] = 60000;
             table["1112001"] = System.Text.Json.JsonSerializer.SerializeToElement(row);
-            character.StateChanged.Add(Observe);
+            observeSub = character.StateChanged.Subscribe(Observe);
             return Task.CompletedTask;
         });
         try
@@ -815,21 +1306,21 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
             Assert.Equal(0, (await Next(alice, CharacterService.ShortcutBarUse, ShortcutBarUseRes.Parser)).Result);
             var cooldown = Assert.Single((await Next(alice, CharacterService.ItemsCdNotify, ItemsCDNotify.Parser)).Items);
             Assert.Equal(1112001, cooldown.ItemId);
-            Assert.True(cooldown.ItemCd > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            Assert.True(cooldown.ItemCd > _clock.GetUtcNow().ToUnixTimeMilliseconds());
             Assert.Equal(directReplies, alice.Inbox.Snapshot().Count(p => p.IsGame(CharacterService.ItemUse)));
             Assert.True(firstHookSawCommit, firstObservation);
             var roles = _app.Services.GetRequiredService<Ro3Emu.Server.Accounts.RoleStore>();
             Assert.Equal(cooldown.ItemCd, DBItemsInfo.Parser.ParseFrom(roles.LoadBagState(session.Role!.Id)!).ItemCds.Data[1112001]);
             var runtime = System.Text.Json.JsonSerializer.Deserialize<ActivityRuntimeState>(roles.LoadActivityRuntime(session.Role.Id)!)!;
-            Assert.Equal(session.ActivityRuntime.AdventureTreasure.PointId, runtime.AdventureTreasure.PointId);
+            Assert.Equal(session.Activities.ActivityRuntime.AdventureTreasure.PointId, runtime.AdventureTreasure.PointId);
 
             await alice.SendGameAsync(CharacterService.ShortcutBarUse, new ShortcutBarUseReq { SlotIndex = 0 });
             Assert.Equal(161, (await Next(alice, CharacterService.ShortcutBarUse, ShortcutBarUseRes.Parser)).Result);
-            Assert.Equal(1, session.Items.Single(i => i.Guid == guid).Stack);
+            Assert.Equal(2, session.Items.Single(i => i.Guid == guid).Stack);
         }
         finally
         {
-            await loop.InvokeAsync(() => { character.StateChanged.Remove(Observe); return Task.CompletedTask; });
+            await loop.InvokeAsync(() => { observeSub?.Dispose(); return Task.CompletedTask; });
         }
     }
 
@@ -860,8 +1351,8 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
                     _app.Services.GetRequiredService<CharacterService>().UseItemAsync(session, new ItemUseReq { ItemGuid = guid, ItemCount = 1 }));
                 Assert.Equal(1, session.Items.Single(i => i.Guid == guid).Stack);
                 Assert.Equal(1, _app.Services.GetRequiredService<Ro3Emu.Server.Accounts.ItemStore>().Load(role).Single(i => i.Guid == guid).Stack);
-                Assert.Equal(0, session.ActivityRuntime.AdventureTreasure.PointId);
-                Assert.Equal(0, session.ItemCds.GetValueOrDefault(1112001));
+                Assert.Equal(0, session.Activities.ActivityRuntime.AdventureTreasure.PointId);
+                Assert.Equal(0, session.Combat.ItemCds.GetValueOrDefault(1112001));
                 Assert.Equal(beforeRuntime, roles.LoadActivityRuntime(role));
                 Assert.Equal(beforeBag, roles.LoadBagState(role));
             }
@@ -869,8 +1360,8 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         }));
         await alice.SendGameAsync(CharacterService.ItemUse, new ItemUseReq { ItemGuid = guid, ItemCount = 1 });
         Assert.Equal(0, (await Next(alice, CharacterService.ItemUse, ItemUseResp.Parser)).Result);
-        Assert.DoesNotContain(session.Items, i => i.Guid == guid);
-        Assert.True(session.ActivityRuntime.AdventureTreasure.PointId > 0);
+        Assert.Contains(session.Items, i => i.Guid == guid); // the dig spends it
+        Assert.True(session.Activities.ActivityRuntime.AdventureTreasure.PointId > 0);
     }
 
     [ClientDataFact]
@@ -886,7 +1377,7 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         await alice.SendGameAsync(82965, new NewActivityFragmentGatherCraftReq());
         Assert.Equal(ErrorCodes.ItemsShort, (await Next(alice, 2, CommonErrorNtf.Parser)).ErrorCode);
         Assert.Equal(0, (await Next(alice, 82965, NewActivityFragmentGatherCraftResp.Parser)).Level);
-        Assert.Equal(0, session.NewActivities!.ActivityInfo[105].ActivityParam.FragmentGather.ProgressFinish);
+        Assert.Equal(0, session.Activities.NewActivities!.ActivityInfo[105].ActivityParam.FragmentGather.ProgressFinish);
 
         await alice.SendGameAsync(NewActivityService.Common, new CommonActivityReq
         {
@@ -895,7 +1386,7 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         var common = await Next(alice, NewActivityService.Common, CommonActivityRes.Parser, r => r.RequestId == 200);
         Assert.Equal(ErrorCodes.ItemsShort, common.Result);
         Assert.Equal(0, common.FragmentGatherCraft.Level);
-        Assert.Equal(0, session.NewActivities!.ActivityInfo[105].ActivityParam.FragmentGather.ProgressFinish);
+        Assert.Equal(0, session.Activities.NewActivities!.ActivityInfo[105].ActivityParam.FragmentGather.ProgressFinish);
     }
 
     [ClientDataFact]
@@ -930,6 +1421,51 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         await using var relog = await InWorld("Alice", create: false);
         var persisted = registry.All().Single(s => s.Role?.Name == "Alice" && !ReferenceEquals(s, owner));
         Assert.Equal(1, persisted.Items.Where(i => i.Entry == 1111001).Sum(i => i.Stack));
+    }
+
+    /// <summary>
+    /// A fragment gift is a social request (another role, its ask): the world's (stage E1.5). From a map loop its scope
+    /// is entered on the world's loop, and the donor's and the asker's activity state stay on their loops.
+    /// </summary>
+    [ClientDataFact]
+    public async Task AFragmentGiftFromAMapLoopIsTheWorldsRequest()
+    {
+        _mapLoops = 2;
+        await _app.StopAsync(); await _app.DisposeAsync(); await InitializeAsync();
+        var window = _app.Services.GetRequiredService<ActivityClock>()
+            .Segments(1014, _clock.GetUtcNow().ToUnixTimeSeconds()).Single();
+        _clock.Set(window.Start + 60);
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        await Gm("alice", "!lvl 99"); await Gm("bob", "!lvl 99");
+        await Gm("bob", "!item 1111001 2");
+        var shards = _app.Services.GetRequiredService<LoopShards>();
+        await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(() => { shards.Reset(); return Task.CompletedTask; });
+
+        await alice.SendGameAsync(82963, new NewActivityFragmentGatherAskReq { ItemConfigID = 1111001 });
+        var ask = await Next(alice, 82963, NewActivityFragmentGatherAskResp.Parser, r => r.AskID > 0);
+        long aliceId = (long)alice.Self!.Uuid;
+        await bob.SendGameAsync(82967, new NewActivityFragmentGatherAskFinishedReq { UserID = aliceId, AskID = ask.AskID });
+        Assert.False((await Next(bob, 82967, NewActivityFragmentGatherAskFinishedResp.Parser)).IsFinished);
+        await bob.SendGameAsync(NewActivityService.Common, new CommonActivityReq
+        {
+            ActivityId = 105, RequestId = 801,
+            FragmentGatherSend = new NewActivityFragmentGatherSendReq { ToUserID = aliceId, AskID = ask.AskID, ItemID = 1111001 },
+        });
+        Assert.Equal(0, (await Next(bob, NewActivityService.Common, CommonActivityRes.Parser, r => r.RequestId == 801)).Result);
+        var registry = _app.Services.GetRequiredService<SessionRegistry>();
+        Assert.Equal(1, registry.All().Single(s => s.Role?.Id == aliceId).Items.Sum(i => i.Entry == 1111001 ? i.Stack : 0));
+
+        await bob.SendGameAsync(82964, new NewActivityFragmentGatherSendReq { ToUserID = aliceId, AskID = ask.AskID, ItemID = 1111001 });
+        await Next(bob, 82964, NewActivityFragmentGatherSendResp.Parser);
+        await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(() => Task.CompletedTask);
+
+        var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(shards.Snapshot(400));
+        Assert.Equal(2, snapshot.GetProperty("mapLoops").GetInt32());
+        // The social scope's role keys are reserved from the world's loop: remote, not a violation.
+        Assert.True(snapshot.GetProperty("remote").GetInt64() > 0);
+        var origins = snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        Assert.DoesNotContain(origins, o => o.StartsWith("reserve-world M->W", StringComparison.Ordinal));
     }
 
     [ClientDataFact]
@@ -1043,8 +1579,8 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         await Next(bob, 82964, NewActivityFragmentGatherSendResp.Parser);
         Assert.Equal(1, sender.Items.Sum(i => i.Entry == 1111001 ? i.Stack : 0));
         Assert.Equal(0, receiver.Items.Sum(i => i.Entry == 1111001 ? i.Stack : 0));
-        Assert.False(receiver.ActivityRuntime.AdventureFragmentAsks[ask.AskID].Finished);
-        Assert.Equal(0, receiver.NewActivities!.ActivityInfo[105].ActivityParam.FragmentGather.DailyData.ReceiveTimes);
+        Assert.False(receiver.Activities.ActivityRuntime.AdventureFragmentAsks[ask.AskID].Finished);
+        Assert.Equal(0, receiver.Activities.NewActivities!.ActivityInfo[105].ActivityParam.FragmentGather.DailyData.ReceiveTimes);
     }
 
     [ClientDataFact]
@@ -1188,11 +1724,88 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         else await relog!.DisposeAsync();
     }
 
-    private static string RepoRoot()
+    /// <summary>A dig that disturbs the Drake boss (TreasureHuntResultRateConfig 5) announces ChatConfig 401 to everyone
+    /// online. The finder is mailed the boss's _iAwardId (Dig - Precious Chest) and another player who hit it is mailed
+    /// _iAssistAwardId (Dig - Co-op Chest).</summary>
+    [ClientDataFact]
+    public async Task TreasureBossIsAnnouncedAndHelpersGetTheCoopChest()
     {
-        var path = new DirectoryInfo(AppContext.BaseDirectory);
-        while (path != null && !Directory.Exists(Path.Combine(path.FullName, "data", "config"))) path = path.Parent;
-        return path?.FullName ?? throw new DirectoryNotFoundException("Repository data/config");
+        var window = _app.Services.GetRequiredService<ActivityClock>()
+            .Segments(1017, _clock.GetUtcNow().ToUnixTimeSeconds()).Single();
+        _clock.Set(window.Start + 60);
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        await Gm("alice", "!lvl 99");
+        await Gm("bob", "!lvl 99");
+        await Gm("alice", "!item 1112001 1");
+        var registry = _app.Services.GetRequiredService<SessionRegistry>();
+        var finder = registry.All().Single(s => s.Role?.Name == "Alice");
+        var helper = registry.All().Single(s => s.Role?.Name == "Bob");
+        Assert.Equal(finder.WorldScene, helper.WorldScene);
+        _app.Services.GetRequiredService<NewActivityService>().TreasureOutcomeForTest = 5;
+
+        long guid = finder.Items.Single(i => i.Entry == 1112001).Guid, from = finder.SceneEntry;
+        await alice.SendGameAsync(CharacterService.ItemUse, new ItemUseReq { ItemGuid = guid, ItemCount = 1 });
+        Assert.Equal(0, (await Next(alice, CharacterService.ItemUse, ItemUseResp.Parser)).Result);
+        var cursor = await Next(alice, 5064, DBTreasureInfoIncrement.Parser, i => i.PointId > 0);
+        var target = _app.Services.GetRequiredService<SceneService>().TreasurePoint(cursor.PointId)!.Value;
+        if (target.Scene != from)
+        {
+            await FollowTripAsync(alice, target.Scene);
+            await Gm("bob", $"!warp {target.Scene}"); // the helper joins the finder
+        }
+        Assert.Equal(finder.WorldScene, helper.WorldScene);
+        string x = target.Position.X.ToString(CultureInfo.InvariantCulture);
+        string z = target.Position.Z.ToString(CultureInfo.InvariantCulture);
+        await Gm("alice", $"!jump {x} {z}");
+        await Gm("bob", $"!jump {x} {z}");
+        await alice.SendGameAsync(SceneService.NpcInteraction, new NpcInteractionReq
+        {
+            NpcUid = SceneService.TreasureUidPrefix | finder.Role!.Id, InteractionId = 21070002,
+        });
+        Assert.Equal(0, (await Next(alice, SceneService.NpcInteraction, NpcInteractionRsp.Parser)).Result);
+        Assert.Equal(5, (int)(await Next(alice, 83251, TreasureEventNotify.Parser, e => (int)e.Type == 5)).Type);
+
+        string map = _app.Services.GetRequiredService<Ro3Emu.Server.Data.GameData>().MapName(finder.SceneEntry);
+        foreach (var bot in new[] { alice, bob })
+        {
+            var marquee = await Next(bot, 1022, SystemBoardCastMsgNtf.Parser, n => n.ChatId == 401);
+            Assert.Equal("Alice", marquee.ParamList[1].Params.Single());
+            Assert.Equal(map, marquee.ParamList[2].Params.Single());
+        }
+
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        long bossUid = finder.Activities.ActivityRuntime.AdventureTreasure.PendingMonsterUid;
+        var boss = await loop.InvokeAsync(() => Task.FromResult(_app.Services.GetRequiredService<Ro3Emu.Server.Maps.World>()
+            .Map(finder.WorldScene).Units.OfType<Ro3Emu.Server.Maps.MonsterUnit>().Single(u => u.Uid == bossUid)));
+        Assert.Equal(80000002, boss.Template.NpcId);
+
+        // Bob hits it first without killing it, then Alice lands the final blow.
+        await loop.InvokeAsync(() => { boss.Hp = Math.Max(boss.Template.MaxHp, 10_000_000); return Task.CompletedTask; });
+        await bob.SendGameAsync(MsgId.Walk, new WalkReq { Pos = boss.Pos, BStop = true, SpeedRate = 1 });
+        await bob.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1000001, TargetId = boss.Uid });
+        Assert.Equal(0, (await Next(bob, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+        await Next(bob, CombatService.SkillHit, SkillHitInfo.Parser, h => h.Dsts.Any(d => d.DstID == boss.Uid));
+        await loop.InvokeAsync(() => { boss.Hp = 1; return Task.CompletedTask; });
+        await alice.SendGameAsync(MsgId.Walk, new WalkReq { Pos = boss.Pos, BStop = true, SpeedRate = 1 });
+        await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1000001, TargetId = boss.Uid });
+        Assert.Equal(0, (await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+        await Next(alice, CombatService.SkillHit, SkillHitInfo.Parser, h => h.Dsts.Any(d => d.DstID == boss.Uid && d.IsDead));
+
+        // MailConfig 11603 "Dig Rewards" (finder's boss kill) and 11604 (assist), each carrying its configured chest.
+        var roles = _app.Services.GetRequiredService<RoleStore>();
+        MailService.Letter[] Letters(GameSession s) => roles.LoadMailbox(s.Role!.Id) is { } blob
+            ? [.. JsonSerializer.Deserialize<MailService.Mailbox>(blob)!.Letters] : [];
+        bool Mailed(GameSession s, int template, int entry) =>
+            Letters(s).Any(l => l.TemplateId == template && l.Attachments.Any(a => a.Entry == entry && a.Count == 1));
+        var deadline = DateTime.UtcNow + Wait;
+        while (DateTime.UtcNow < deadline && !(Mailed(finder, 11603, 1300088) && Mailed(helper, 11604, 1300089)))
+            await Task.Delay(50);
+        Assert.True(Mailed(finder, 11603, 1300088), "finder's Dig - Precious Chest mail");
+        Assert.True(Mailed(helper, 11604, 1300089), "helper's Dig - Co-op Chest mail");
+        Assert.DoesNotContain(Letters(finder), l => l.TemplateId == 11604);
+        Assert.DoesNotContain(finder.Items, i => i.Entry == 1300088);
+        Assert.Equal(0, finder.Activities.ActivityRuntime.AdventureTreasure.PendingMonsterAward);
     }
 
     /// <summary>106802 counts a committed dig at the Treasure Map's point (growth title 4's 704090 [106802,20], the
@@ -1209,13 +1822,14 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
         await QuestProbe.AcceptAsync(_app, _http, "alice", 110008);
         await Gm("alice", "!item 1112001 1");
         var session = _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Role?.Name == "Alice");
-        long guid = session.Items.Single(i => i.Entry == 1112001).Guid;
+        long guid = session.Items.Single(i => i.Entry == 1112001).Guid, from = session.SceneEntry;
         await alice.SendGameAsync(CharacterService.ItemUse, new ItemUseReq { ItemGuid = guid, ItemCount = 1 });
         Assert.Equal(0, (await Next(alice, CharacterService.ItemUse, ItemUseResp.Parser)).Result);
         var cursor = await Next(alice, 5064, DBTreasureInfoIncrement.Parser, i => i.PointId > 0);
         Assert.Equal(0, (await QuestProbe.ReadAsync(_app, "alice", 704090))!.CompleteNum[0]);
 
         var target = _app.Services.GetRequiredService<SceneService>().TreasurePoint(cursor.PointId)!.Value;
+        if (target.Scene != from) await FollowTripAsync(alice, target.Scene);
         string x = target.Position.X.ToString(CultureInfo.InvariantCulture);
         string z = target.Position.Z.ToString(CultureInfo.InvariantCulture);
         await Gm("alice", $"!jump {x} {z}");
@@ -1224,7 +1838,7 @@ public sealed class ActivityAdventuresTests : IAsyncLifetime
             NpcUid = SceneService.TreasureUidPrefix | session.Role!.Id, InteractionId = 21070002,
         });
         Assert.Equal(0, (await Next(alice, SceneService.NpcInteraction, NpcInteractionRsp.Parser)).Result);
-        await Next(alice, 83251, TreasureEventNotify.Parser);
+        await Next(alice, 83251, TreasureEventNotify.Parser, e => (int)e.Type is 1 or 4 or 5);
         await QuestProbe.AtAsync(_app, "alice", 704090, 1);
         await QuestProbe.DoneAsync(_app, "alice", 110008);
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Ro3Emu.Server.Accounts;
 
 namespace Ro3Emu.Server.Game.Ownership;
@@ -6,27 +7,37 @@ namespace Ro3Emu.Server.Game.Ownership;
 public sealed partial class OwnerRegistry
 {
     private readonly GameLoop _loop;
+    internal GameLoop Loop => _loop;
     private readonly RoleStore _roles;
     private readonly ILogger<OwnerRegistry>? _log;
     private long _rolesInRecovery;
     /// <summary>Roles that cannot log in again until a restart (RoleOwnerState.RecoveryRequired). Any thread may read it.</summary>
     public long RolesInRecovery => Interlocked.Read(ref _rolesInRecovery);
-    private readonly Dictionary<long, RoleOwner> _rolesById = [];
+    // Stage E2.3: the loop's lanes use one registry from their own threads. Ids and counters are interlocked, the maps
+    // concurrent, the queue-age pair under the wait table's lock; a role owner itself changes only under its role key.
+    private readonly ConcurrentDictionary<long, RoleOwner> _rolesById = [];
     private long _operation, _admissionSequence;
+    private long NextOperation() => Interlocked.Increment(ref _operation);
+    private long NextAdmission() => Interlocked.Increment(ref _admissionSequence);
     public ReservationCoordinator Reservations { get; } = new();
-    public long Deferred { get; private set; }
-    public double MaxQueueAgeMs { get; private set; }
-    public double TotalQueueWaitMs { get; private set; }
-    public long RealmScopes { get; private set; }
-    public long RuntimeIntents { get; private set; }
-    public long HandoverCount { get; internal set; }
+    private long _deferred, _realmScopes, _runtimeIntents, _handovers, _handoverConflicts;
+    public long Deferred => Interlocked.Read(ref _deferred);
+    public double MaxQueueAgeMs { get { lock (_waitByOrigin) return _maxQueueAgeMs; } }
+    public double TotalQueueWaitMs { get { lock (_waitByOrigin) return _totalQueueWaitMs; } }
+    private double _maxQueueAgeMs, _totalQueueWaitMs;
+    public long RealmScopes => Interlocked.Read(ref _realmScopes);
+    public long RuntimeIntents => Interlocked.Read(ref _runtimeIntents);
+    public long HandoverCount => Interlocked.Read(ref _handovers);
+    internal void CountHandover() => Interlocked.Increment(ref _handovers);
     /// <summary>Replacement admissions that encountered an unresolved predecessor handover/readiness fence.</summary>
-    public long HandoverConflicts { get; internal set; }
+    public long HandoverConflicts => Interlocked.Read(ref _handoverConflicts);
+    internal void CountHandoverConflict() => Interlocked.Increment(ref _handoverConflicts);
+    private void CountDeferred(string origin) { Interlocked.Increment(ref _deferred); DeferredForTest?.Invoke(origin); }
     internal Action<string>? DeferredForTest { get; set; }
     public OwnerRegistry(GameLoop loop, RoleStore roles, ILogger<OwnerRegistry>? log = null)
     {
         _loop = loop; _roles = roles; _log = log; loop.Owners = this;
-        // Diagnostics (C/D 15 inventories): RO3EMU_OWNER_AUDIT=<file> appends every uncovered expansion to the file
+        // Ownership diagnostics: RO3EMU_OWNER_AUDIT=<file> appends every uncovered expansion to the file
         // and lets it proceed under its parent, so one full test run lists every dependency of a narrowed scope.
         if (Environment.GetEnvironmentVariable("RO3EMU_OWNER_AUDIT") is { Length: > 0 } auditFile)
             UncoveredForTest = line => { lock (AuditFileLock) File.AppendAllText(auditFile, line + Environment.NewLine); };
@@ -49,7 +60,8 @@ public sealed partial class OwnerRegistry
         {
             var vector = _roles.ReadRevisionVector(id);
             if (vector.Deleted) throw new InvalidOperationException($"Deleted role {id}.");
-            _rolesById.Add(id, owner = new RoleOwner(id, vector.Epoch) { Revisions = vector.Parts, RecoveryChanged = RecoveryChanged });
+            // Another lane may have registered it meanwhile: the first one stays.
+            owner = _rolesById.GetOrAdd(id, new RoleOwner(id, vector.Epoch) { Revisions = vector.Parts, RecoveryChanged = RecoveryChanged });
         }
         return owner;
     }
@@ -62,7 +74,7 @@ public sealed partial class OwnerRegistry
         AssertLoop();
         if (snapshot.Deleted) throw new Accounts.Persistence.OwnerRevisionConflictException();
         if (!_rolesById.TryGetValue(snapshot.RoleId, out var owner))
-            _rolesById.Add(snapshot.RoleId, owner = new RoleOwner(snapshot.RoleId, snapshot.Epoch)
+            owner = _rolesById.GetOrAdd(snapshot.RoleId, new RoleOwner(snapshot.RoleId, snapshot.Epoch)
             {
                 Revisions = snapshot.Parts.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal),
                 RecoveryChanged = RecoveryChanged,
@@ -86,11 +98,14 @@ public sealed partial class OwnerRegistry
         AssertLoop();
         if (!ReferenceEquals(owner.Attachment, lease))
             throw new InvalidOperationException("Only the current role attachment can quiesce its owner.");
-        if (owner.State is RoleOwnerState.Deleting or RoleOwnerState.Deleted or RoleOwnerState.RecoveryRequired)
-            throw new InvalidOperationException($"Role {owner.RoleId} cannot begin handover from {owner.State}.");
-        owner.State = RoleOwnerState.Quiescing;
-        owner.QuiesceAdmission = _admissionSequence;
-        return owner.QuiesceAdmission;
+        lock (owner.Sync) // a pin on another lane checks these two together (LegacyOwnerScope.Pin)
+        {
+            if (owner.State is RoleOwnerState.Deleting or RoleOwnerState.Deleted or RoleOwnerState.RecoveryRequired)
+                throw new InvalidOperationException($"Role {owner.RoleId} cannot begin handover from {owner.State}.");
+            owner.State = RoleOwnerState.Quiescing;
+            owner.QuiesceAdmission = Interlocked.Read(ref _admissionSequence);
+            return owner.QuiesceAdmission;
+        }
     }
     internal void RoleDeleted(long roleId, long epoch)
     {
@@ -110,7 +125,7 @@ public sealed partial class OwnerRegistry
         AssertLoop();
         if (_rolesById.TryGetValue(roleId, out var owner) && owner.State is RoleOwnerState.Deleted or RoleOwnerState.Detached
             && owner.Attachment == null && owner.Detaching == null)
-            _rolesById.Remove(roleId);
+            _rolesById.TryRemove(KeyValuePair.Create(roleId, owner));
     }
     internal void BindLegacySelection(GameSession session)
     {
@@ -135,9 +150,15 @@ public sealed partial class OwnerRegistry
         AssertLoop();
         if (!_rolesById.TryGetValue(before.RoleId, out var owner)) return;
         if (owner.LifecycleEpoch != before.Epoch) throw new InvalidOperationException("Commit applied to another role lifecycle.");
-        var next = owner.Revisions.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
-        foreach (string part in parts.Distinct()) next[part] = checked(before.Revision(part) + 1);
-        owner.Revisions = next;
+        string[] written = [.. parts.Distinct()];
+        // Commits of different parts of one role can come from two lanes: the copy and the replace in one step.
+        lock (owner.Sync)
+        {
+            // Revisions only grow within a lifecycle. A lazy write's continuation can run after a later synchronous write of the
+            // same part already recorded a newer revision; taking its own "before + 1" then moved the cache back, and the next
+            // write expecting it failed its revision check (a field kill's reward, #484).
+            owner.Revisions = owner.RaisedRevisions(written.Select(part => (part, checked(before.Revision(part) + 1))));
+        }
     }
     internal OwnerContext? Current => _loop.CurrentWork?.Ownership is { Active: true } context ? context : null;
     internal void BindPresentation(OwnerContext context, GameSession session)
@@ -159,15 +180,15 @@ public sealed partial class OwnerRegistry
     }
     internal void AssertLoop()
     { if (!_loop.IsOnLoop) throw new InvalidOperationException("Owner state must run on its game loop."); }
-    // Deferred admissions by origin (C/D 16 diagnostics): count, total and max queued time, and which origin held a
+    // Deferred admissions by origin (diagnostics): count, total and max queued time, and which origin held a
     // conflicting key when the admission first had to wait. Read off the loop by the metrics endpoint, hence the lock.
-    private readonly Dictionary<long, string> _origins = [];
+    private readonly ConcurrentDictionary<long, string> _origins = [];
     // Admission time of each keyed operation and the gate it waits at while keeping its keys, for the stuck-work report.
-    private readonly Dictionary<long, long> _admittedAt = [];
-    private readonly Dictionary<long, string> _waitingAt = [];
+    private readonly ConcurrentDictionary<long, long> _admittedAt = [];
+    private readonly ConcurrentDictionary<long, string> _waitingAt = [];
     private sealed class WaitUse { public long Count; public double WaitMs, MaxWaitMs; public readonly Dictionary<string, long> BlockedBy = []; }
     private readonly Dictionary<string, WaitUse> _waitByOrigin = [];
-    internal void Forget(long operation) { _origins.Remove(operation); _admittedAt.Remove(operation); }
+    internal void Forget(long operation) { _origins.TryRemove(operation, out _); _admittedAt.TryRemove(operation, out _); }
     // The blocking origin and the kind of key it holds: entity kind only, never an id or an account name, so there is
     // one label per conflict shape and the 16 slots per origin do not fill with individual keys.
     private string BlockerLabel(ReservationKey[] keys) => Reservations.Blocker(keys) is { } blocker
@@ -205,6 +226,12 @@ public sealed partial class OwnerRegistry
                 use.BlockedBy[blockedBy] = use.BlockedBy.GetValueOrDefault(blockedBy) + 1;
         }
     }
+    /// <summary>Starts the by-origin wait and Realm tables over (metrics reset); live reservations are untouched.</summary>
+    internal void ResetOriginStats()
+    {
+        lock (_waitByOrigin) _waitByOrigin.Clear();
+        lock (_realmByOrigin) _realmByOrigin.Clear();
+    }
     private object WaitByOrigin()
     {
         lock (_waitByOrigin)
@@ -224,7 +251,7 @@ public sealed partial class OwnerRegistry
     private long RealmAdmitted(string origin, ReservationKey[] keys, long queuedAt)
     {
         if (!keys.Any(x => x.Kind == ReservationKind.Realm)) return 0;
-        RealmScopes++;
+        Interlocked.Increment(ref _realmScopes);
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         lock (_realmByOrigin)
         {
@@ -266,8 +293,11 @@ public sealed partial class OwnerRegistry
     {
         AssertLoop();
         double elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(queuedAt).TotalMilliseconds;
-        MaxQueueAgeMs = Math.Max(MaxQueueAgeMs, elapsed);
-        TotalQueueWaitMs += elapsed;
+        lock (_waitByOrigin)
+        {
+            _maxQueueAgeMs = Math.Max(_maxQueueAgeMs, elapsed);
+            _totalQueueWaitMs += elapsed;
+        }
     }
     internal void AssertCurrent(OwnerContext context)
     {
@@ -275,7 +305,7 @@ public sealed partial class OwnerRegistry
         if (!context.Active || context.Registry != this || !ReferenceEquals(Current, context))
             throw new InvalidOperationException("Owner capability is inactive or belongs to another operation.");
     }
-    /// <summary>C/D 15 audit (tests only): when set, a nested request or write its scope does not cover is reported
+    /// <summary>Ownership audit (tests only): when set, a nested request or write its scope does not cover is reported
     /// here and proceeds under the parent instead of throwing, so one run lists every expansion.</summary>
     internal Action<string>? UncoveredForTest { get; set; }
     internal bool AuditUncovered(string what)
@@ -288,6 +318,24 @@ public sealed partial class OwnerRegistry
     /// request for them borrows instead of throwing).</summary>
     internal bool CurrentCovers(params ReservationKey[] keys) =>
         Current is not { RuntimeOnly: false } parent || Reservations.Covers(parent.Operation, keys);
+    /// <summary>
+    /// Stage E1 accounting (<see cref="LoopShards"/>): a reservation of the realm or a shared entity belongs to the world
+    /// loop, one of an entity on a runtime map (<see cref="ReservationKey.Scene"/>) to that map's loop, one of a role to
+    /// the loop of that role's session. A nested request that borrows its parent's keys counts too.
+    /// </summary>
+    private void TouchShards(ReservationKey[] keys)
+    {
+        if (_loop.Shards is not { } shards) return;
+        foreach (var key in keys)
+            if (key is { Kind: ReservationKind.Entity, OwnerRole: not 0 }) shards.ReserveRole(key.OwnerRole, "reserve-role");
+            // A map that closed since its key was made is no loop's any more: placing it again would never be undone.
+            else if (key is { Kind: ReservationKind.Entity, Scene: not 0 } && shards.Placed(key.Scene)) shards.TouchMap(key.Scene, "reserve-map");
+            else if (key.Kind is ReservationKind.Realm or ReservationKind.Entity) shards.TouchWorld("reserve-world");
+            else if (key.Kind is ReservationKind.RolePart or ReservationKind.RoleLifecycle
+                && long.TryParse(key.Id, System.Globalization.CultureInfo.InvariantCulture, out long role))
+                shards.ReserveRole(role, "reserve-role");
+    }
+
     public Task<LegacyOwnerScope> EnterAsync(string origin, params ReservationKey[] keys)
         => EnterAsync(origin, keys, CancellationToken.None);
     internal async Task<LegacyOwnerScope> EnterAsync(string origin, ReservationKey[] keys, CancellationToken cancellation,
@@ -295,6 +343,7 @@ public sealed partial class OwnerRegistry
     {
         AssertLoop();
         cancellation.ThrowIfCancellationRequested();
+        TouchShards(keys);
         var permit = _loop.CurrentWork ?? throw new InvalidOperationException("Owner scope needs an admitted operation.");
         var request = Current;
         if (request?.RuntimeOnly == true) request.AssertRequest();
@@ -305,20 +354,20 @@ public sealed partial class OwnerRegistry
                 throw new InvalidOperationException($"{origin} expands {parent.Origin}'s reservations after mutation admission.");
             return new(this, permit, parent, owns: false);
         }
-        long operation = ++_operation;
+        long operation = NextOperation();
         long queuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         bool deferred = false;
         string? blockedBy = null;
         try
         {
-            while (!Reservations.TryReserve(operation, keys))
+            while (Reservations.TryReserveOrWait(operation, keys) is { } released)
             {
                 if (!deferred)
                 {
-                    Deferred++; deferred = true; DeferredForTest?.Invoke(origin);
+                    CountDeferred(origin); deferred = true;
                     blockedBy = BlockerLabel(keys);
                 }
-                await Reservations.Changed.WaitAsync(cancellation);
+                await released.WaitAsync(cancellation);
                 cancellation.ThrowIfCancellationRequested();
                 if (request?.RuntimeOnly == true) request.AssertRequest();
             }
@@ -327,7 +376,7 @@ public sealed partial class OwnerRegistry
         if (deferred) { RecordQueueAgeCore(queuedAt); RecordWait(realmLabel ?? origin, blockedBy!, queuedAt); }
         _origins[operation] = realmLabel ?? origin;
         _admittedAt[operation] = System.Diagnostics.Stopwatch.GetTimestamp();
-        return new(this, permit, new OwnerContext(this, operation, ++_admissionSequence, origin)
+        return new(this, permit, new OwnerContext(this, operation, NextAdmission(), origin)
         {
             RequestCurrent = request?.RequestCurrent, RequestSession = request?.RequestSession,
             RealmAdmittedAt = RealmAdmitted(realmLabel ?? origin, keys, deferred ? queuedAt : 0),
@@ -341,14 +390,25 @@ public sealed partial class OwnerRegistry
         internal long Operation => operation;
         internal long QueuedAt;
         internal string? BlockedBy;
+        internal bool Touched;
         public void Dispose() => registry.Reservations.Abandon(operation);
     }
-    internal AdmissionRetry Retries() { AssertLoop(); return new(this, ++_operation); }
-    internal LegacyOwnerScope? TryEnter(string origin, params ReservationKey[] keys) => TryEnter(origin, keys, null);
-    /// <summary>One attempt; with <paramref name="retry"/> the wait is recorded once, at admission.</summary>
-    internal LegacyOwnerScope? TryEnter(string origin, ReservationKey[] keys, AdmissionRetry? retry)
+    internal AdmissionRetry Retries() { AssertLoop(); return new(this, NextOperation()); }
+    internal LegacyOwnerScope? TryEnter(string origin, params ReservationKey[] keys) => TryEnter(origin, keys, null, out _);
+    /// <summary>One attempt; <paramref name="released"/> is what to await before the next one when it is refused.</summary>
+    internal LegacyOwnerScope? TryEnter(string origin, ReservationKey[] keys, out Task released) =>
+        TryEnter(origin, keys, null, out released);
+    /// <summary>One attempt; with <paramref name="retry"/> the wait is recorded once, at admission. A refused attempt
+    /// sets <paramref name="released"/> to the signal of the next change, taken in the same step as the refusal: read
+    /// before the attempt it could already be complete (a refusal that drops its writer mark signals), read after it a
+    /// release on another lane in between could be missed.</summary>
+    internal LegacyOwnerScope? TryEnter(string origin, ReservationKey[] keys, AdmissionRetry? retry, out Task released)
     {
+        released = Task.CompletedTask;
         AssertLoop();
+        // A retried admission counts its keys once, where it starts (stage E1): a wakeup may run after the role moved.
+        if (retry is not { Touched: true }) TouchShards(keys);
+        if (retry != null) retry.Touched = true;
         var permit = _loop.CurrentWork ?? throw new InvalidOperationException("Owner scope needs an admitted operation.");
         var request = Current;
         if (request?.RuntimeOnly == true) request.AssertRequest();
@@ -359,27 +419,28 @@ public sealed partial class OwnerRegistry
                 throw new InvalidOperationException("Nested ticker expanded its scope.");
             return new(this, permit, parent, owns: false);
         }
-        long operation = retry?.Operation ?? ++_operation;
-        if (!Reservations.TryReserve(operation, keys))
+        long operation = retry?.Operation ?? NextOperation();
+        var refused = retry == null ? Reservations.TryReserveOrAbandon(operation, keys) : Reservations.TryReserveOrWait(operation, keys);
+        if (refused != null)
         {
+            released = refused;
             if (retry == null)
             {
-                Reservations.Abandon(operation);
-                Deferred++; DeferredForTest?.Invoke(origin);
+                CountDeferred(origin);
                 // A retry loop records its wait at admission (RecordQueueAge); note who blocked this attempt.
                 NoteBlocked(origin, BlockerLabel(keys));
             }
             else if (retry.QueuedAt == 0)
             {
                 retry.QueuedAt = System.Diagnostics.Stopwatch.GetTimestamp(); retry.BlockedBy = BlockerLabel(keys);
-                Deferred++; DeferredForTest?.Invoke(origin);
+                CountDeferred(origin);
             }
             return null;
         }
         if (retry is { QueuedAt: not 0 }) { RecordQueueAgeCore(retry.QueuedAt); RecordWait(origin, retry.BlockedBy, retry.QueuedAt); }
         _origins[operation] = origin;
         _admittedAt[operation] = System.Diagnostics.Stopwatch.GetTimestamp();
-        return new(this, permit, new OwnerContext(this, operation, ++_admissionSequence, origin)
+        return new(this, permit, new OwnerContext(this, operation, NextAdmission(), origin)
         {
             RequestCurrent = request?.RequestCurrent, RequestSession = request?.RequestSession,
             RealmAdmittedAt = RealmAdmitted(origin, keys, 0),
@@ -389,8 +450,14 @@ public sealed partial class OwnerRegistry
     /// <summary>Declare the complete scope together with an old semaphore. Independent intents do not
     /// retain owner keys while queued at that gate. At wake-up, TryEnter either admits both in the same
     /// loop turn or releases the gate before waiting for an owner. The caller releases the gate.</summary>
+    /// <remarks><paramref name="moved"/>: checked each time an admission of its own takes the gate (not when a held
+    /// scope is borrowed), before any key is counted or reserved; true refuses the caller with
+    /// <see cref="SessionMovedException"/>.</remarks>
+    internal Task<LegacyOwnerScope> EnterWithGateAsync(string origin, SemaphoreSlim gate,
+        ReservationKey[] keys, CancellationToken cancellation = default) => EnterWithGateAsync(origin, gate, keys, null, cancellation);
+
     internal async Task<LegacyOwnerScope> EnterWithGateAsync(string origin, SemaphoreSlim gate,
-        ReservationKey[] keys, CancellationToken cancellation = default)
+        ReservationKey[] keys, Func<bool>? moved, CancellationToken cancellation)
     {
         AssertLoop();
         if (Current is { RuntimeOnly: false } parent)
@@ -399,19 +466,20 @@ public sealed partial class OwnerRegistry
             _waitingAt[parent.Operation] = origin;
             try { await gate.WaitAsync(cancellation); return borrowed; }
             catch { borrowed.Dispose(); throw; }
-            finally { _waitingAt.Remove(parent.Operation); }
+            finally { _waitingAt.TryRemove(parent.Operation, out _); }
         }
         using var retry = Retries();
         while (true)
         {
             await gate.WaitAsync(cancellation);
+            Task changed;
             try
             {
                 cancellation.ThrowIfCancellationRequested();
-                if (TryEnter(origin, keys, retry) is { } scope) return scope;
+                if (moved?.Invoke() == true) throw new SessionMovedException();
+                if (TryEnter(origin, keys, retry, out changed) is { } scope) return scope;
             }
             catch { gate.Release(); throw; }
-            var changed = Reservations.Changed;
             gate.Release();
             await changed.WaitAsync(cancellation);
         }
@@ -423,8 +491,9 @@ public sealed partial class OwnerRegistry
         AssertLoop();
         static string Key(ReservationKey key) => $"{key.Kind}:{key.Id}{(key.Part.Length == 0 ? "" : "/" + key.Part)}";
         var held = Reservations.Held
-            .Where(x => x.Value.Length != 0 && _admittedAt.ContainsKey(x.Key))
-            .Select(x => (x.Key, Keys: x.Value, Age: System.Diagnostics.Stopwatch.GetElapsedTime(_admittedAt[x.Key])))
+            .Select(x => (x.Key, Keys: x.Value, At: _admittedAt.GetValueOrDefault(x.Key))) // one read: another lane may forget it
+            .Where(x => x.Keys.Length != 0 && x.At != 0)
+            .Select(x => (x.Key, x.Keys, Age: System.Diagnostics.Stopwatch.GetElapsedTime(x.At)))
             .Where(x => x.Age >= age).OrderByDescending(x => x.Age).Take(8)
             .Select(x => $"{x.Key}:{_origins.GetValueOrDefault(x.Key, "?")}:{x.Age.TotalMilliseconds:F0}ms[{string.Join(",", x.Keys.Select(Key))}]"
                 + (_waitingAt.TryGetValue(x.Key, out var gate) ? " waiting at " + gate : ""))
@@ -436,17 +505,20 @@ public sealed partial class OwnerRegistry
     { using var scope = await EnterAsync(origin, keys); await work(); }
     /// <summary>Combat/scene continuations retain their existing runtime guards. Their durable sections
     /// must enter an exclusive scope; a suspended publication cannot reserve resources needed to finish itself.</summary>
-    internal async Task RunRuntimeAsync(string origin, Func<Task> work)
+    internal Task RunRuntimeAsync(string origin, Func<Task> work) =>
+        RunRuntimeAsync(origin, work, static run => run());
+
+    internal async Task RunRuntimeAsync<T>(string origin, T state, Func<T, Task> work)
     {
         AssertLoop();
         var permit = _loop.CurrentWork ?? throw new InvalidOperationException("Runtime intent needs an admitted operation.");
         if (Current is { RuntimeOnly: false })
             throw new InvalidOperationException("A runtime root cannot borrow an exclusive operation.");
-        long operation = ++_operation;
+        long operation = NextOperation();
         if (!Reservations.TryReserve(operation, [])) throw new InvalidOperationException("Empty runtime declaration conflicted.");
-        using var scope = new LegacyOwnerScope(this, permit, new OwnerContext(this, operation, ++_admissionSequence, origin, runtimeOnly: true), owns: true);
-        RuntimeIntents++;
-        await work();
+        using var scope = new LegacyOwnerScope(this, permit, new OwnerContext(this, operation, NextAdmission(), origin, runtimeOnly: true), owns: true);
+        Interlocked.Increment(ref _runtimeIntents);
+        await work(state);
     }
     internal Task RunEconomicRequestAsync(GameSession session, Func<Task> work)
     {
@@ -480,7 +552,8 @@ public sealed partial class OwnerRegistry
     public object Snapshot() => new
     {
         conflicts = Reservations.Conflicts, deferred = Deferred, maxQueueAgeMs = MaxQueueAgeMs,
-        totalQueueWaitMs = TotalQueueWaitMs, realmScopes = RealmScopes, runtimeIntents = RuntimeIntents,
+        totalQueueWaitMs = TotalQueueWaitMs, realmScopes = RealmScopes, realmHoldBacks = Reservations.RealmHoldBacks,
+        runtimeIntents = RuntimeIntents,
         handovers = HandoverCount, handoverConflicts = HandoverConflicts, rolesInRecovery = RolesInRecovery, realmByOrigin = RealmByOrigin(), waitByOrigin = WaitByOrigin()
     };
 

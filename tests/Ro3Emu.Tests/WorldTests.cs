@@ -43,6 +43,25 @@ public class WorldTests
 
     public WorldTests() => _world = new World(_sink, new GameLoop(NullLogger<GameLoop>.Instance), NullLogger<World>.Instance);
 
+    /// <summary>Stage E2: map loops on their own threads open their maps at once. Each runtime map is created (and put on
+    /// the tick) once, and every thread gets that one.</summary>
+    [Fact]
+    public void MapsOpenedFromSeveralThreadsAtOnceAreOneInstanceEach()
+    {
+        var seen = new System.Collections.Concurrent.ConcurrentDictionary<long, MapInstance>();
+        int split = 0;
+        Parallel.For(0, 8, new ParallelOptions { MaxDegreeOfParallelism = 8 }, _ =>
+        {
+            for (long scene = 9_000_001; scene <= 9_002_000; scene++)
+            {
+                var map = _world.Map(scene);
+                if (!ReferenceEquals(seen.GetOrAdd(scene, map), map)) Interlocked.Increment(ref split);
+            }
+        });
+        Assert.Equal(0, split);
+        Assert.All(seen, entry => Assert.Same(entry.Value, _world.TryMap(entry.Key)));
+    }
+
     private sealed class TestUnit : WorldUnit
     {
         public override EntityBase Entity() => new() { Uuid = (ulong)Uid, EntityType = 1 };
@@ -219,6 +238,64 @@ public class WorldTests
             SceneEntry = scene,
             Position = new Vec3 { X = x, Z = z },
         };
+    }
+
+    /// <summary>A session on a channel with no client (an in-process player).</summary>
+    private static GameSession Silent(string name, float x, float z, long scene = 10111) => new(new SilentChannel(), null!)
+    {
+        Role = new Role(name.GetHashCode(), "acc", 1, name, 1, 1000, 1, 0, 0, 0, scene, x, 0, z, 0),
+        SceneEntry = scene,
+        Position = new Vec3 { X = x, Z = z },
+    };
+
+    [Fact]
+    public async Task AMapWithOnlySessionsWithoutAClientRestsAndItsUnitsHaveNoViewer()
+    {
+        var silent = Silent("S", 100, 100);
+        await _world.JoinAsync(silent);
+        var unit = Unit(9, 105, 100);
+        await _world.AddUnitAsync(unit);
+        Assert.False(_world.HasPlayers(10111)); // monsters there rest as on an empty map
+        Assert.Empty(unit.Viewers);
+        Assert.Empty(silent.VisibleUnits);
+        await _world.JoinAsync(Player("A", 101, 100));
+        Assert.True(_world.HasPlayers(10111));
+        Assert.Single(unit.Viewers);
+    }
+
+    [Fact]
+    public async Task ASessionWithoutAClientIsSeenButNeverSees()
+    {
+        var real = Player("A", 100, 100);
+        var silent = Silent("B", 110, 100);
+        await _world.JoinAsync(real);
+        await _world.JoinAsync(silent);
+        Assert.Contains(silent, real.Visible);
+        Assert.Empty(silent.Visible);
+        Assert.Contains("A+B", _sink.Events);
+        Assert.DoesNotContain("B+A", _sink.Events);
+
+        await _world.MoveAsync(silent, To(silent, 112, 100));
+        await _world.MoveAsync(real, To(real, 101, 100));
+        Assert.Contains("A~B", _sink.Events);
+        Assert.DoesNotContain("B~A", _sink.Events);
+
+        await _world.MoveAsync(silent, To(silent, 400, 100));
+        Assert.Contains("A-B", _sink.Events);
+        Assert.DoesNotContain(silent, real.Visible);
+        Assert.Empty(real.Observers);
+    }
+
+    [Fact]
+    public async Task ARebalanceNeverSwapsForASessionWithoutAClient()
+    {
+        var silent = Silent("S", 100, 100);
+        silent.ViewLimit = 1;
+        await _world.JoinAsync(silent);
+        await _world.JoinAsync(Player("A", 101, 100));
+        await _world.JoinAsync(Player("B", 102, 100));
+        Assert.Equal(0, await _world.RebalanceAsync(_ => true));
+        Assert.Empty(silent.Visible);
     }
 
     private static WalkReq To(GameSession s, float x, float z)

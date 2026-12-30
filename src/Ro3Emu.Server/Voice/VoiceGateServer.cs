@@ -59,20 +59,20 @@ public sealed class VoiceGateServer(IOptions<ServerOptions> options, VoiceTicket
         return base.StartAsync(cancellationToken);
     }
 
-    protected override async Task ExecuteAsync(CancellationToken ct)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (_listener == null) return; // relay off
         using var listener = _listener;
-        while (!ct.IsCancellationRequested)
+        while (!stoppingToken.IsCancellationRequested)
         {
             Socket socket;
-            try { socket = await listener.AcceptAsync(ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            try { socket = await listener.AcceptAsync(stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (SocketException e)
             {
                 // A transient accept failure (handle exhaustion, reset) must not stop the host.
                 log.LogWarning("VoiceGate accept failed: {Error}", e.SocketErrorCode);
-                try { await Task.Delay(100, ct); }
+                try { await Task.Delay(100, stoppingToken); }
                 catch (OperationCanceledException) { break; }
                 continue;
             }
@@ -191,7 +191,7 @@ public sealed class VoiceGateServer(IOptions<ServerOptions> options, VoiceTicket
         var claim = tickets.Consume(roleId, token, payload[25..]);
         if (claim == null) return false;
         string account = claim.Account;
-        bool alive = await loop.InvokeAsync(() => Task.FromResult(sessions.All().Any(s =>
+        bool alive = await loop.InvokeSharedAsync(() => Task.FromResult(sessions.All().Any(s =>
             string.Equals(s.Account, account, StringComparison.Ordinal) && s.Role?.Id == roleId)));
         if (!alive) return false;
         var previous = rooms.Authenticate(account, roleId, connection);

@@ -28,12 +28,45 @@ public sealed record MonsterTemplate(
     public float DamageRadius { get; init; }
     /// <summary>NPCConfig _iNPCSubType 3 MT_MINI, 4 MT_MVP, 6 MT_BOSS, as the boss skills and Paragon count them.</summary>
     public bool IsBoss { get; init; }
+    /// <summary>Its HP is restored when it is back from a lost fight: AIConfig _iUnFightBUFF holds the full-heal buff
+    /// (MonsterService.ResetHealBuff), or the NPC has no AI row (inferred).</summary>
+    public bool HealsOnReturn { get; init; } = true;
+    /// <summary>AIConfig _iHatredDeclineSpeed: the share (per 10000) of a hatred entry it loses at each decline step
+    /// (inferred, see MonsterService.Hatred).</summary>
+    public int HatredDeclineSpeed { get; init; }
+    /// <summary>AIConfig _iHatredDeclineTime: milliseconds between two decline steps; -1 or 0 never declines (inferred).</summary>
+    public int HatredDeclineTimeMs { get; init; }
+    /// <summary>AIConfig _iMinHatredDecline: the least a decline step takes from an entry (inferred).</summary>
+    public int MinHatredDecline { get; init; }
+    /// <summary>NPCConfig _kTopHatredBuff: the buff its current target carries (CombatEffectsService.MoveTopHatredBuffAsync).</summary>
+    public int TopHatredBuffId { get; init; }
+    /// <summary>AttriMonsterConfig attribute 236 ele_reduce, "Reduces damage taken when your defensive element is at a
+    /// disadvantage" (<see cref="Game.DamageAttributes.CounteredElement"/>): 10000 on every Phantom Realm and Realm of the
+    /// Gods boss row (211xxx, 212xxx), as their born buff 910801 "Element Counter Immunity" says.</summary>
+    public long ElementCounterResistance { get; init; }
 }
 
 /// <summary>A live monster on a map (entityType 1): HP, home point, current walk segment and AI state. The siege war
 /// machines derive from it (TerritoryWarsService.CannonUnit, VehicleUnit): they take damage and die as monsters do.</summary>
 public class MonsterUnit : WorldUnit
 {
+    /// <summary>One player's hatred on this monster (MonsterService.Hatred).</summary>
+    public sealed class ThreatRecord
+    {
+        public long Value { get; set; }
+        /// <summary>When his damage, heal or Provoke last added to it; HateClearTime counts from here.</summary>
+        public long LastHitMs { get; set; }
+        /// <summary>When its last decline step was due; the next one is AIConfig _iHatredDeclineTime later.</summary>
+        public long DeclinedAtMs { get; set; }
+    }
+    /// <summary>The players who have engaged it since it last left combat, with their hatred: the one source of truth
+    /// for whom it fights next when it loses its target (MonsterService.Hatred).</summary>
+    public Dictionary<Game.GameSession, ThreatRecord> ThreatTable { get; } = [];
+    /// <summary>The sessions whose auto-attack (GameSession.Attack) targets it, kept by that property's setter.</summary>
+    internal HashSet<Game.GameSession> Attackers { get; } = [];
+    /// <summary>The loop whose surround table holds its slot (MonsterService.Surround), -1 for none: the release goes to
+    /// that table without looking the map up (a closed room's map must not be placed again).</summary>
+    internal int SurroundShard { get; set; } = -1;
     /// <summary>Its kind's stats; GmSetEntityAttr swaps in a changed copy for this one unit.</summary>
     public required MonsterTemplate Template { get; set; }
     /// <summary>Instance-specific final outgoing damage rate; 10000 leaves field and dungeon monsters unchanged.</summary>
@@ -53,11 +86,18 @@ public class MonsterUnit : WorldUnit
     internal bool DeathDurable { get; set; }
     internal long StagedLethalDamage { get; set; }
     internal bool KillObserversStarted { get; set; }
+    /// <summary>1 once the observers after the lethal hit's publication started (CombatService.FinalizeLethalPublicationAsync).</summary>
+    internal int LethalPublicationStarted;
+    /// <summary>The roles whose hits count for its kill's quest credit (TaskObjectives), until the kill takes them.</summary>
+    internal HashSet<long>? TaskParticipants { get; set; }
 
     /// <summary>Temporary strongest movement slow (basis points), with an absolute server-millisecond expiry.</summary>
     public int SlowMovementBp { get; set; }
     public long SlowMovementExpireMs { get; set; }
     public int? BuffSpeedCm { get; set; }
+    /// <summary>The swing interval its counted debuffs' attack speed gives (CombatService.PublishMonsterAttributesAsync); null: the template's.</summary>
+    public int? BuffSwingIntervalMs { get; set; }
+    public int SwingIntervalMs => BuffSwingIntervalMs ?? Template.SwingIntervalMs;
     public int SpeedCm(long nowMs) => Math.Min(BuffSpeedCm ?? Template.SpeedCm, SlowMovementExpireMs > nowMs
         ? (int)Math.Max(1, Template.SpeedCm * (10000L - SlowMovementBp) / 10000L) : int.MaxValue);
 
@@ -72,13 +112,52 @@ public class MonsterUnit : WorldUnit
     public GameSession? Target { get; set; }
     /// <summary>Tower pet currently drawing this monster's attacks; owner remains the fallback target (inferred).</summary>
     public TowerPetUnit? PetTarget { get; set; }
+    /// <summary>The allied companion this monster answers when no player or tower pet holds it.
+    /// Keep it with the other targets: the map checks this even for every unseen, idle monster.</summary>
+    internal CompanionUnit? CompanionTarget { get; set; }
     public long NextSwingMs { get; set; }
     public long NextChaseMs { get; set; }
+    /// <summary>When its target hid (MonsterService.HoldForHidden), 0 while it is seen.</summary>
+    public long HiddenSinceMs { get; set; }
+    /// <summary>When this monster may search a way around an obstacle again: a straight walk failed, and the search is not free.</summary>
+    public long NextPathMs { get; set; }
+    /// <summary>The walk under way is a leg round an obstacle (MonsterService.WalkAround): the chase lets it end before it
+    /// tries the straight line again.</summary>
+    public bool Detouring { get; set; }
+    /// <summary>The legs of the way round still to walk after the current one, and where the target stood when it was found.</summary>
+    public Queue<(float X, float Z)>? Detour { get; set; }
+    public (float X, float Z) DetourGoal { get; set; }
     public bool Returning { get; set; }
+    /// <summary>A treasure dig spawned it (SceneService.SpawnTreasureMonsterAsync): only its death looks for a waiting owner.</summary>
+    public bool TreasureDig => TreasureOwner != 0;
+    /// <summary>The role whose dig spawned it; 0: no dig did. Uids restart with the process, so a saved pending uid can belong
+    /// to another player's dug monster: the fight is the owner's, not whoever has the uid.</summary>
+    public long TreasureOwner { get; init; }
     /// <summary>Back home it keeps its damage instead of healing to full (the siege castle, TerritoryWarsService.SiegeObjects).</summary>
     public bool KeepsDamage { get; set; }
     /// <summary>It never takes a target, so it neither locks nor chases anybody (the siege castle's AIConfig _iCanInBattle 0).</summary>
     public bool StaysOutOfBattle { get; set; }
+    /// <summary>It takes no damage from any source (a raid boss during a protected phase, RaidTrialsService).</summary>
+    public bool Invulnerable { get; set; }
+    /// <summary>HP at or below which a hit leaves it at once <see cref="Invulnerable"/> and alive (a raid boss's protected
+    /// phase about to start, so no burst or damage over time kills it first); 0: none.</summary>
+    public long GuardHp { get; set; }
+
+    /// <summary>Takes <paramref name="damage"/> from its HP, as every damage path does: none while invulnerable, and a hit
+    /// that crosses <see cref="GuardHp"/> lands but leaves it alive and invulnerable. Returns the damage to show.</summary>
+    public long Wound(long damage)
+    {
+        if (Invulnerable || damage <= 0) return 0;
+        long after = Math.Max(0, Hp - damage);
+        if (GuardHp > 0 && Hp > GuardHp && after <= GuardHp) // from above it: HP set below it (a GM) is not guarded
+        {
+            Invulnerable = true;
+            after = Math.Max(1, after);
+            damage = Hp - after;
+        }
+        Hp = after;
+        return damage;
+    }
     public long LastCombatMs { get; set; }
     /// <summary>Boss special-skill scheduler state, created when the boss first engages (MonsterService.BossSkills).</summary>
     public BossSkillRuntime? BossSkills { get; set; }
@@ -94,6 +173,10 @@ public class MonsterUnit : WorldUnit
     /// <summary>A destination it walks to between fights instead of roaming at home (MonsterService.March); null: none.</summary>
     public MonsterMarch? March { get; set; }
 
+    /// <summary>Players this unit does not pick as a target on sight (MonsterService.NearestTarget); null: none. A hit
+    /// from them still makes them its target.</summary>
+    public Func<GameSession, bool>? Ignores { get; set; }
+
     /// <summary>Status bits (property 2701); bit 15 = fighting.</summary>
     public long StatusBits { get; set; }
 
@@ -106,6 +189,8 @@ public class MonsterUnit : WorldUnit
     public Action<EntityBase>? EntityExtras { get; set; }
 
     public override void Tick(MapInstance map, GameTime time) => Brain?.Tick(this, map);
+
+    internal override bool Resting => Viewers.Count == 0 && Brain?.Dormant(this) != false;
 
     /// <summary>Position along the current segment at <paramref name="nowMs"/> (updates X/Y/Z).</summary>
     public void Advance(long nowMs)
@@ -196,4 +281,7 @@ public sealed class MonsterMarch(float goalX, float goalZ, float arriveRadius)
 public interface IMonsterBrain
 {
     void Tick(MonsterUnit monster, MapInstance map);
+
+    /// <summary>Nothing is in progress for it: its tick only moves the roam clock.</summary>
+    bool Dormant(MonsterUnit monster);
 }

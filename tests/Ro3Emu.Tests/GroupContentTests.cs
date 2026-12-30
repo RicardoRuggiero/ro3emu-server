@@ -52,7 +52,6 @@ public sealed partial class GroupContentTests : IAsyncLifetime
     {
         await _app.StopAsync();
         await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -185,8 +184,8 @@ public sealed partial class GroupContentTests : IAsyncLifetime
         long instance = 0;
         foreach (var bot in new[] { alice, bob })
             (instance, info) = await Load(bot, CasualBattleService.Scene);
-        Assert.Equal(1, Session(alice).EventFaction);
-        Assert.Equal(2, Session(bob).EventFaction);
+        Assert.Equal(1, Session(alice).Instances.EventFaction);
+        Assert.Equal(2, Session(bob).Instances.EventFaction);
         Assert.Equal(0, info.Stage);
         Assert.Equal([1L, 0, 2, 0], info.Vars.Single(v => v.VarId == 304).Vi64);
         long open = info.StageModuleData.StageStartTime / 1000;
@@ -612,8 +611,8 @@ public sealed partial class GroupContentTests : IAsyncLifetime
         Assert.Equal((DungeonRes)1, (await Next(alice, DungeonService.Result, DungeonResNotify.Parser)).Res);
         await Next(alice, DungeonService.AwardNotify, SyncMultiDungeonAwardNotify.Parser);
         // The clear is the Hidden Realm's: its record, not the drawn Hard boss's.
-        Assert.True(Session(alice).Dungeons!.Records["50199:1"].Passed);
-        Assert.False(Session(alice).Dungeons!.Records.ContainsKey($"{drawn.Random.MultiDungeonId}:{drawn.Random.MarkId}"));
+        Assert.True(Session(alice).Instances.Dungeons!.Records["50199:1"].Passed);
+        Assert.False(Session(alice).Instances.Dungeons!.Records.ContainsKey($"{drawn.Random.MultiDungeonId}:{drawn.Random.MarkId}"));
         for (int i = 0; i < 100 && AwardInfo(alice, 50199, 1).FirstPassState != MultiDungeonFirstPassState.PassLongTime; i++)
             await Task.Delay(20); // 5062 follows the award notify
         Assert.Equal(MultiDungeonFirstPassState.PassLongTime, AwardInfo(alice, 50199, 1).FirstPassState);
@@ -699,6 +698,23 @@ public sealed partial class GroupContentTests : IAsyncLifetime
         var saved = JsonSerializer.Deserialize<DungeonService.State>(Service<Server.Accounts.RoleStore>().LoadDungeons((long)alice.Self.Uuid)!)!;
         Assert.Equal(2, saved.Honors[$"{Trial}:1"][101011]);
         Assert.Equal(1, saved.Honors[$"{Trial}:1"][101012]);
+    }
+
+    /// <summary>Issue #783: a raid given up in its preparation settles without its Start Battle button.</summary>
+    [ClientDataFact]
+    public async Task RaidGivenUpInPreparationDropsStartBattle()
+    {
+        await using var alice = await InWorld("Alice");
+        await Gm(alice, "!lvl 99");
+        await Gm(alice, "!dungeonsolo on");
+        Assert.Equal(0, await Enter(alice, Request(Trial, 1, RaidScene)));
+        var (instance, info) = await Load(alice, RaidScene);
+        if (!info.Vars.Any(v => v.VarId == 1001))
+            await Next(alice, DungeonService.BaseInfo, DungeonBaseInfoNotify.Parser, m => m.Vars.Any(v => v.VarId == 1001));
+        await alice.SendGameAsync(DungeonService.ClientEvent, new ClientDungeonEvent { StrCmd = "DungeonGiveUp" });
+        var settled = await Next(alice, DungeonService.BaseInfo, DungeonBaseInfoNotify.Parser,
+            m => m.DungeonId == instance && m.StageModuleData.MapState == 2);
+        Assert.Empty(settled.Vars.Single(v => v.VarId == 1001).Vi64);
     }
 
     [ClientDataFact]

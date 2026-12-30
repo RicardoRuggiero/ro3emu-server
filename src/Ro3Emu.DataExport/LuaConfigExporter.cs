@@ -13,25 +13,30 @@ public sealed class LuaConfigExporter : IDisposable
 {
     private readonly Lua _lua;
     private readonly string _root;
+    private readonly int _export;
+    private readonly Dictionary<string, string> _modules = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LuaFunction _searcher; // Lua holds a native function pointer. Keep its delegate alive with the VM.
 
     /// <param name="luacRoot">The decoded tree (LuaDecode output).</param>
     public LuaConfigExporter(string luacRoot)
     {
         _root = Path.GetFullPath(luacRoot);
-        // require() in the client resolves lower-case module names by file name anywhere in the tree.
-        var index = new StringBuilder("MODULES = {\n");
-        foreach (var file in Directory.EnumerateFiles(_root, "*.luac", SearchOption.AllDirectories))
-        {
-            var name = Path.GetFileNameWithoutExtension(file).ToLowerInvariant();
-            index.Append($"[\"{name}\"] = [==[{file}]==],\n");
-        }
-        index.Append("}\n");
-
-        _lua = new Lua();
+        _lua = new Lua(openLibs: false);
         _lua.Encoding = Encoding.UTF8; // Chinese names in the scene-editor tables
         _lua.OpenLibs();
-        Run(index.ToString(), "modules");
+
+        // A client require() may only name a module in the decoded tree. Never interpret its argument as a path.
+        foreach (var file in Directory.EnumerateFiles(_root, "*.luac", SearchOption.AllDirectories))
+            _modules[Path.GetFileNameWithoutExtension(file)] = file;
+        _searcher = SearchModule;
+        _lua.Register("clientSearcher", _searcher);
         Run(Driver, "driver");
+
+        // The chunks run in this VM's globals; keep export where they cannot replace it.
+        _lua.GetGlobal("export");
+        _export = _lua.Ref(LuaRegistry.Index);
+        _lua.PushNil();
+        _lua.SetGlobal("export");
     }
 
     /// <summary>
@@ -68,19 +73,50 @@ public sealed class LuaConfigExporter : IDisposable
     /// <summary>Runs one module and returns its table as JSON.</summary>
     public bool TryExport(string file, out string json, out string message)
     {
-        _lua.GetGlobal("export");
-        _lua.PushString(file);
-        if (_lua.PCall(1, 1, 0) != LuaStatus.OK)
+        if (LoadChunk(file))
         {
-            message = _lua.ToString(-1);
-            json = "";
-            _lua.Pop(1);
+            _lua.RawGetInteger(LuaRegistry.Index, _export);
+            _lua.Insert(-2); // export(chunk)
+            if (_lua.PCall(1, 1, 0) == LuaStatus.OK)
+            {
+                json = _lua.ToString(-1);
+                message = "";
+                _lua.Pop(1);
+                return true;
+            }
+        }
+        message = _lua.ToString(-1);
+        json = "";
+        _lua.Pop(1);
+        return false;
+    }
+
+    // Lua's loadfile uses a narrow filename on Windows. Open the path in .NET and give Lua only
+    // bytecode. As with luaL_loadbufferx, leave either the compiled function or an error on the stack.
+    private bool LoadChunk(string file)
+    {
+        try
+        {
+            return _lua.LoadBuffer(File.ReadAllBytes(file), "@" + file, "b") == LuaStatus.OK;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _lua.PushString(ex.Message);
             return false;
         }
-        json = _lua.ToString(-1);
-        message = "";
-        _lua.Pop(1);
-        return true;
+    }
+
+    // A package searcher returns the loader and its path, or a single diagnostic string.
+    private int SearchModule(IntPtr state)
+    {
+        if (_lua.Type(1) != LuaType.String || !_modules.TryGetValue(_lua.ToString(1), out var path))
+        {
+            _lua.PushString("no client module");
+            return 1;
+        }
+        if (!LoadChunk(path)) return 1;
+        _lua.PushString(path);
+        return 2;
     }
 
     public void Dispose() => _lua.Dispose();
@@ -97,13 +133,29 @@ public sealed class LuaConfigExporter : IDisposable
           return { newIndexFunc = function(t, k, v) rawset(t, k, v) end,
                    pairsFunc = function(t) return next, t, nil end }
         end
-        table.insert(package.searchers, 2, function(name)
-          local path = MODULES[string.lower(name)]
-          if not path then return "\n\tno client module " .. name end
-          local chunk, err = loadfile(path, "b")
-          if not chunk then error(err) end
-          return chunk, path
-        end)
+
+        -- Keep only preload and the indexed binary loader, with no filesystem or C-library searchers.
+        package.searchers = { package.searchers[1], clientSearcher }
+        clientSearcher = nil
+        package.loadlib = nil
+        package.searchpath = nil
+        package.path = ""
+        package.cpath = ""
+        -- require returns package.loaded entries before any searcher runs, so the libraries go from there too.
+        package.loaded.os = nil
+        package.loaded.io = nil
+        package.loaded.debug = nil
+        package.loaded.coroutine = nil
+        os = nil
+        io = nil
+        debug = nil
+        coroutine = nil
+        dofile = nil
+        loadfile = nil
+        -- load and string.dump would hand bytecode built at run time to the VM; collectgarbage can stop the collector.
+        load = nil
+        string.dump = nil
+        collectgarbage = nil
 
         local function isArray(t)
           local n = 0
@@ -177,8 +229,7 @@ public sealed class LuaConfigExporter : IDisposable
           return result
         end
 
-        function export(path)
-          local chunk = assert(loadfile(path, "b"))
+        function export(chunk)
           local t = chunk()
           local data = t
           if type(t) == "table" and type(rawget(t, "m_kValues")) == "table" then

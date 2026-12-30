@@ -27,6 +27,7 @@ public abstract class AuctionTestsHost : IAsyncLifetime
     protected WebApplication app = null!;
     protected string http = "";
     protected (int Http, int Micro, int Game) ports;
+    protected int MapLoops { get; set; }
     protected const int Multi = 50101, Boss = 4300001, Entry = 1200000;
     protected const long Scene = 3120401;
     protected static readonly TimeSpan Wait = TimeSpan.FromSeconds(15);
@@ -51,6 +52,7 @@ public abstract class AuctionTestsHost : IAsyncLifetime
             o.HttpPort = ports.Http;
             o.MicroGatePort = ports.Micro;
             o.GameGatePort = ports.Game;
+            o.Loops.MapLoops = MapLoops;
         }, clock);
         SureHitRolls.Install(app); // lethal hits are prepared; a FLEE miss would only be noise
         await app.StartAsync();
@@ -61,7 +63,6 @@ public abstract class AuctionTestsHost : IAsyncLifetime
     {
         await app.StopAsync();
         await app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(dataDir, true); } catch (IOException) { }
     }
 
@@ -190,7 +191,6 @@ public abstract class AuctionTestsHost : IAsyncLifetime
     {
         await app.StopAsync();
         await app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         clock.Advance(downtime);
         await StartHostAsync();
     }
@@ -235,8 +235,8 @@ public sealed partial class AuctionTests : AuctionTestsHost
         var state = Service<AuctionStore>().Get(row.Id)!;
         Assert.Equal((long)bob.Self!.Uuid, state.Owner);
         Assert.Equal(1800, state.Reserve);
-        Assert.Equal(2, Mailbox(alice).Letters.Count(m => m.DeliveryKey.StartsWith($"auction:{row.Id}:outbid:")));
-        Assert.Equal(1, Mailbox(bob).Letters.Count(m => m.DeliveryKey.StartsWith($"auction:{row.Id}:outbid:")));
+        Assert.Equal(2, Mailbox(alice).Letters.Count(m => m.DeliveryKey.StartsWith($"auction:{row.Id}:outbid:", StringComparison.Ordinal)));
+        Assert.Equal(1, Mailbox(bob).Letters.Count(m => m.DeliveryKey.StartsWith($"auction:{row.Id}:outbid:", StringComparison.Ordinal)));
         Assert.Equal(bobFunds - 1200 - 1800, Currency(bob));
         Assert.Equal(aliceFunds - 1000 - 1500, Currency(alice)); // outbid refunds remain in mail until claimed
         // 82002 is the client's "You've been outbid" notice: only the role that just lost the lead receives it.
@@ -364,6 +364,117 @@ public sealed partial class AuctionTests : AuctionTestsHost
     }
 
     [Fact]
+    public async Task APartyLotEndsWhenTheMembersStillInsidePassAndTheOthersLeftWithoutBidding()
+    {
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        await using var carol = await InWorld("Carol");
+        var row = Seed(AuctionType.Dungeon, alice, bob, carol);
+        await Service<GameLoop>().InvokeAsync(() =>
+        {
+            Session(alice).InstanceId = row.RunId;
+            Session(bob).InstanceId = row.RunId;
+            return Task.CompletedTask;
+        });
+
+        await alice.SendGameAsync(AuctionService.Quit, new QuitAuctionReq { AuctionId = row.Id });
+        Assert.Equal(0, (await Next(alice, AuctionService.Quit, QuitAuctionRes.Parser)).Result);
+        Assert.Equal(AuctionState.Bidding, Service<AuctionStore>().Get(row.Id)!.State);
+
+        await bob.SendGameAsync(AuctionService.Quit, new QuitAuctionReq { AuctionId = row.Id });
+        Assert.Equal(0, (await Next(bob, AuctionService.Quit, QuitAuctionRes.Parser)).Result);
+        await Next(alice, AuctionService.DungeonDone, DungeonAuctionDoneNtf.Parser);
+        var settled = Service<AuctionStore>().Get(row.Id)!;
+        Assert.Equal(AuctionState.Settled, settled.State);
+        Assert.Contains(settled.Winner, row.Eligible);
+    }
+
+    /// <summary>A reservation in the countdown is paid, so the member who made it and left has not passed.</summary>
+    [Fact]
+    public async Task APartyLotWithAPaidReservationFromAMemberWhoLeftDoesNotEndWhenInsideMembersPass()
+    {
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        await Gm(bob, "!zeny 5000");
+        var row = Seed(AuctionType.Dungeon, alice, bob);
+        long now = clock.GetUtcNow().ToUnixTimeSeconds();
+        row.State = AuctionState.Public;
+        row.Start = now + 30;
+        row.End = now + 150;
+        SaveRows(row);
+        Assert.Equal(0, (await Bid(bob, row.Id, 900, BiddingType.Auto)).Result);
+        await Service<GameLoop>().InvokeAsync(() =>
+        {
+            Session(alice).InstanceId = row.RunId; // Bob is outside
+            return Task.CompletedTask;
+        });
+        await alice.SendGameAsync(AuctionService.Quit, new QuitAuctionReq { AuctionId = row.Id });
+        Assert.Equal(0, (await Next(alice, AuctionService.Quit, QuitAuctionRes.Parser)).Result);
+        var passed = Service<AuctionStore>().Get(row.Id)!;
+        Assert.Equal(AuctionState.Public, passed.State);
+        Assert.Equal(now + 150, passed.End);
+
+        // Bob is gone when the lot opens: his reservation pauses, and Alice has passed, so the lot is over.
+        var sessions = Service<SessionRegistry>();
+        var bobSession = Session(bob);
+        var unregistered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sessions.UnregisteredForTest = current => { if (ReferenceEquals(current, bobSession)) unregistered.TrySetResult(); };
+        try
+        {
+            await bob.DisposeAsync();
+            await unregistered.Task.WaitAsync(TimeSpan.FromSeconds(10)); // the server has seen him go
+        }
+        finally { sessions.UnregisteredForTest = null; }
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await Service<AuctionService>().ProcessPrebuysAsync(); // pauses the reservation, so the lot ends
+        await Service<AuctionService>().ProcessPrebuysAsync(); // and refunds it, with nothing left to bid on
+        Assert.Empty(Service<AuctionStore>().Prebuys());
+        var refund = Assert.Single(Mailbox(bob).Letters, m => m.TemplateId == 1040 && m.Attachments.Sum(a => (long)a.Count) == 900);
+        // LC_DAL_Mail._decodeCancelAuction reads one integer: the ItemConfig id of the lot.
+        var refunded = Assert.Single(LanguageData.Parser.ParseFrom(refund.ContentParams!).Param);
+        Assert.Equal((LanguageParamType.Int, (long)row.Entry), (refunded.Tp, refunded.IntParam));
+        Assert.True(Service<AuctionStore>().Get(row.Id)!.End <= clock.GetUtcNow().ToUnixTimeSeconds());
+    }
+
+    /// <summary>Quit is a party auction's message: it refunds no bid on another auction, even beside a waiting reservation.</summary>
+    [Fact]
+    public async Task QuitRefusesALotOfAnotherAuction()
+    {
+        await using var alice = await InWorld("Alice");
+        await Gm(alice, "!zeny 5000");
+        var row = Seed(AuctionType.Guild, alice);
+        await alice.SendGameAsync(AuctionService.Quit, new QuitAuctionReq { AuctionId = row.Id });
+        Assert.Equal(ErrorCodes.Parameter, (await Next(alice, AuctionService.Quit, QuitAuctionRes.Parser)).Result);
+        Assert.Empty(Service<AuctionStore>().Get(row.Id)!.GiveUp);
+    }
+
+    [Fact]
+    public async Task APartyLotWithABidFromAMemberWhoLeftDoesNotEndWhenInsideMembersPass()
+    {
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        await using var carol = await InWorld("Carol");
+        await Gm(carol, "!zeny 5000");
+        var row = Seed(AuctionType.Dungeon, alice, bob, carol);
+        Assert.Equal(0, (await Bid(carol, row.Id, row.Price, BiddingType.Manual)).Result);
+        await Service<GameLoop>().InvokeAsync(() =>
+        {
+            Session(alice).InstanceId = row.RunId;
+            Session(bob).InstanceId = row.RunId;
+            return Task.CompletedTask;
+        });
+
+        foreach (var bot in new[] { alice, bob })
+        {
+            await bot.SendGameAsync(AuctionService.Quit, new QuitAuctionReq { AuctionId = row.Id });
+            Assert.Equal(0, (await Next(bot, AuctionService.Quit, QuitAuctionRes.Parser)).Result);
+        }
+        var current = Service<AuctionStore>().Get(row.Id)!;
+        Assert.Equal(AuctionState.Bidding, current.State);
+        Assert.True(current.End > clock.GetUtcNow().ToUnixTimeSeconds());
+    }
+
+    [Fact]
     public async Task FailedReadyMarkerRetriesOnlyAfterCompletedProducerHandoff()
     {
         await using var alice = await InWorld("Alice");
@@ -434,8 +545,91 @@ public sealed partial class AuctionTests : AuctionTestsHost
         await Service<AuctionService>().ProcessPrebuysAsync();
         Assert.Equal(0, Service<AuctionStore>().Get(cheap.Id)!.Owner);
         Assert.Equal((long)alice.Self!.Uuid, Service<AuctionStore>().Get(other.Id)!.Owner);
-        Assert.Single(Mailbox(alice).Letters, m => m.DeliveryKey.StartsWith("prebuy:")
-            && m.DeliveryKey.EndsWith(":cancel"));
+        Assert.Single(Mailbox(alice).Letters, m => m.DeliveryKey.StartsWith("prebuy:", StringComparison.Ordinal)
+            && m.DeliveryKey.EndsWith(":cancel", StringComparison.Ordinal));
+    }
+
+    /// <summary>#833: the only party member abandons a lot in its countdown. The lot opens and ends at once instead of ending
+    /// before its start, its settlement removes it on the client (82013 isFix), and a later 82005 gets no empty party list.</summary>
+    [Fact]
+    public async Task AbandoningALotInItsCountdownEndsItAndSendsNoEmptyPartyList()
+    {
+        await using var alice = await InWorld("Alice");
+        var row = Seed(AuctionType.Dungeon, alice);
+        long now = clock.GetUtcNow().ToUnixTimeSeconds();
+        row.State = AuctionState.Public;
+        row.Start = now + 30;
+        row.End = now + 150;
+        SaveRows(row);
+        await alice.SendGameAsync(AuctionService.Quit, new QuitAuctionReq { AuctionId = row.Id });
+        Assert.Equal(0, (await Next(alice, AuctionService.Quit, QuitAuctionRes.Parser)).Result);
+        var passed = Service<AuctionStore>().Get(row.Id)!;
+        Assert.True(passed.Start <= passed.End && passed.End <= clock.GetUtcNow().ToUnixTimeSeconds());
+        Assert.NotEqual(AuctionState.Public, passed.State);
+
+        await Service<AuctionService>().SettleAsync(row.Id);
+        Assert.Equal(AuctionState.Settled, Service<AuctionStore>().Get(row.Id)!.State);
+        Assert.Equal(row.Id, (await Next(alice, AuctionService.DungeonChanged, DungeonAuctionItemChangeNotify.Parser, n => n.IsFix)).AuctionId);
+        int mark = alice.Inbox.Snapshot().Count;
+        await alice.SendGameAsync(AuctionService.Self, new QuerySelfAuctionReq { AuctionType = AuctionType.Dungeon });
+        await alice.SendGameAsync(AuctionService.Self, new QuerySelfAuctionReq { AuctionType = AuctionType.World });
+        Assert.Equal(AuctionType.World, (await Next(alice, AuctionService.Self, QuerySelfAuctionRes.Parser)).AuctionType);
+        Assert.Single(alice.Inbox.Snapshot().Skip(mark), e => e.IsGame(AuctionService.Self));
+    }
+
+    /// <summary>A restart pauses a countdown reservation; the lot opens with it still waiting and its role leads by a manual bid.
+    /// Quitting refunds both the reservation and the lead, so the role that quit is not the winner; after the lot's end the quit
+    /// is refused and both wait for settlement.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QuittingALotLedBesideAPausedReservationRefundsBoth(bool afterEnd)
+    {
+        long id, role;
+        long start;
+        await using (var alice = await InWorld("Alice"))
+        {
+            await Gm(alice, "!zeny 10000");
+            role = (long)alice.Self!.Uuid;
+            start = Currency(alice);
+            var row = Seed(AuctionType.Dungeon, alice);
+            row.State = AuctionState.Public;
+            row.Start = clock.GetUtcNow().ToUnixTimeSeconds() + 30;
+            row.End = row.Start + 120;
+            SaveRows(row);
+            id = row.Id;
+            Assert.Equal(0, (await Bid(alice, id, 800, BiddingType.Auto)).Result);
+        }
+        await app.StopAsync();
+        await app.DisposeAsync();
+        await StartHostAsync();
+        await using var again = await InWorld("Alice", create: false);
+        Assert.True(Assert.Single(Service<AuctionStore>().Prebuys()).Paused);
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await Service<AuctionService>().ProcessPrebuysAsync();
+        var opened = Service<AuctionStore>().Get(id)!;
+        Assert.Equal(AuctionState.Bidding, opened.State);
+        Assert.Equal(0, (await Bid(again, id, opened.Price, BiddingType.Manual)).Result);
+        Assert.Equal(role, Service<AuctionStore>().Get(id)!.Owner);
+        if (afterEnd)
+        {
+            clock.Advance(TimeSpan.FromSeconds(121));
+            await again.SendGameAsync(AuctionService.Quit, new QuitAuctionReq { AuctionId = id });
+            Assert.Equal(ErrorCodes.NotForSale, (await Next(again, AuctionService.Quit, QuitAuctionRes.Parser)).Result);
+            // The sweep may refund the reservation as unused meanwhile; the quit itself refunds nothing.
+            Assert.DoesNotContain(Mailbox(again).Letters, m => m.DeliveryKey.EndsWith(":cancel", StringComparison.Ordinal));
+            if (Service<AuctionStore>().Get(id) is { } ended) Assert.Equal(role, ended.Owner);
+            return;
+        }
+
+        await again.SendGameAsync(AuctionService.Quit, new QuitAuctionReq { AuctionId = id });
+        Assert.Equal(0, (await Next(again, AuctionService.Quit, QuitAuctionRes.Parser)).Result);
+        var quit = Service<AuctionStore>().Get(id)!;
+        Assert.Equal(0, quit.Owner);
+        Assert.Equal(0, quit.Reserve);
+        Assert.Empty(Service<AuctionStore>().Prebuys());
+        long mailed = Mailbox(again).Letters.Where(m => m.TemplateId == 1040).SelectMany(m => m.Attachments).Sum(a => (long)a.Count);
+        Assert.Equal(start, Currency(again) + mailed);
     }
 
     [Fact]
@@ -457,7 +651,6 @@ public sealed partial class AuctionTests : AuctionTestsHost
         }
         await app.StopAsync();
         await app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         await StartHostAsync();
         await using var again = await InWorld("Alice", create: false);
         Assert.Equal(role, (long)again.Self!.Uuid);
@@ -488,11 +681,11 @@ public sealed partial class AuctionTests : AuctionTestsHost
         Assert.Equal(ErrorCodes.Unknown, (await Bid(bob, row.Id, 1000, BiddingType.Manual)).Result);
         Assert.Equal(funds, Currency(bob));
         Assert.Equal((long)alice.Self!.Uuid, Service<AuctionStore>().Get(row.Id)!.Owner);
-        Assert.DoesNotContain(Mailbox(alice).Letters, m => m.DeliveryKey.StartsWith($"auction:{row.Id}:outbid:"));
+        Assert.DoesNotContain(Mailbox(alice).Letters, m => m.DeliveryKey.StartsWith($"auction:{row.Id}:outbid:", StringComparison.Ordinal));
         FixtureSql.Execute(Service<AccountStore>(), "DROP TRIGGER fail_auction_bid");
         Assert.Equal(0, (await Bid(bob, row.Id, 1000, BiddingType.Manual)).Result);
         Assert.Equal(funds - 1000, Currency(bob));
-        Assert.Single(Mailbox(alice).Letters, m => m.DeliveryKey.StartsWith($"auction:{row.Id}:outbid:"));
+        Assert.Single(Mailbox(alice).Letters, m => m.DeliveryKey.StartsWith($"auction:{row.Id}:outbid:", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -522,11 +715,11 @@ public sealed partial class AuctionTests : AuctionTestsHost
         Assert.Equal(0, (await Batch(0, 2, 2)).Result);
         Assert.Equal(0, (await Batch(2, 1, 3)).Result); // client sends only the new slot, total remains 3
         Assert.Equal(3, Service<AuctionStore>().Prebuys().Count);
-        Assert.Equal(3, Session(alice).Auction!.PreBuyNum["4:5001:1200000"]);
+        Assert.Equal(3, Session(alice).Social.Auction!.PreBuyNum["4:5001:1200000"]);
         await Gm(alice, $"!zeny -{Currency(alice) - 100}");
         Assert.Equal(ErrorCodes.AuctionCurrencyShort, (await Batch(3, 1, 4)).Result);
         Assert.Equal(3, Service<AuctionStore>().Prebuys().Count);
-        Assert.Equal(3, Session(alice).Auction!.PreBuyNum["4:5001:1200000"]);
+        Assert.Equal(3, Session(alice).Social.Auction!.PreBuyNum["4:5001:1200000"]);
     }
 
     [Fact]
@@ -553,7 +746,7 @@ public sealed partial class AuctionTests : AuctionTestsHost
         Assert.Equal(0, res.Results[rows[0].Id].Result);
         Assert.Equal(ErrorCodes.AuctionCurrencyShort, res.Results[rows[1].Id].Result);
         Assert.Single(Service<AuctionStore>().Prebuys());
-        Assert.Equal(1, Session(alice).Auction!.PreBuyNum["4:5001:1200000"]);
+        Assert.Equal(1, Session(alice).Social.Auction!.PreBuyNum["4:5001:1200000"]);
         Assert.Equal(starting - 800, Currency(alice));
     }
 
@@ -581,7 +774,68 @@ public sealed partial class AuctionTests : AuctionTestsHost
         Assert.Equal((long)bob.Self!.Uuid, Service<AuctionStore>().Get(manual.Id)!.Owner);
         Assert.Equal(0, Service<AuctionStore>().Get(future.Id)!.Owner);
         Assert.Equal(starting - 500, Currency(alice));
-        Assert.Single(Mailbox(alice).Letters, m => m.DeliveryKey.StartsWith("prebuy:")
-            && m.DeliveryKey.EndsWith(":unused"));
+        Assert.Single(Mailbox(alice).Letters, m => m.DeliveryKey.StartsWith("prebuy:", StringComparison.Ordinal)
+            && m.DeliveryKey.EndsWith(":unused", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task FailedPrebuyCommitLeavesOpenItemsCacheUntouched()
+    {
+        await using var alice = await InWorld("Alice");
+        await Gm(alice, "!zeny 10000");
+        long role = (long)alice.Self!.Uuid;
+        var row = Seed(AuctionType.Dungeon, alice);
+        long now = clock.GetUtcNow().ToUnixTimeSeconds();
+        row.State = AuctionState.Public;
+        row.Start = now + 30;
+        row.End = now + 150;
+        SaveRows(row);
+        Assert.Equal(0, (await Bid(alice, row.Id, 800, BiddingType.Auto)).Result);
+        clock.Advance(TimeSpan.FromSeconds(31));
+
+        // Prime the shared OpenItems cache before triggering a commit failure during prebuy processing.
+        var cachedBefore = Assert.Single(Service<AuctionStore>().OpenItems(), r => r.Id == row.Id);
+        Assert.Equal(0, cachedBefore.Owner);
+        Assert.Equal(500, cachedBefore.Price);
+        Assert.Equal(0, cachedBefore.Reserve);
+        Assert.Equal(0, cachedBefore.Revision);
+
+        bool sawCleanCacheDuringCommit = false;
+        var accounts = Service<AccountStore>();
+        accounts.BeforeCommitForTest = label =>
+        {
+            if (label != "auction/process-prebuy") return;
+            var during = Assert.Single(Service<AuctionStore>().OpenItems(), r => r.Id == row.Id);
+            // Values, not the same object: another auction write ending meanwhile re-reads the cache (a new generation).
+            sawCleanCacheDuringCommit = during.Owner == 0 && during.Price == 500 && during.Reserve == 0
+                && during.Revision == 0 && !during.Auto && during.Joined.Count == 0;
+            throw new InvalidOperationException("prebuy commit probe");
+        };
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Service<AuctionService>().ProcessPrebuysAsync());
+            Assert.True(sawCleanCacheDuringCommit);
+            Assert.Equal(0, cachedBefore.Owner);
+            Assert.Equal(500, cachedBefore.Price);
+            Assert.Equal(0, cachedBefore.Reserve);
+            Assert.Equal(0, cachedBefore.Revision);
+            Assert.False(cachedBefore.Auto);
+            Assert.Empty(cachedBefore.Joined);
+            var cachedAfter = Assert.Single(Service<AuctionStore>().OpenItems(), r => r.Id == row.Id);
+            Assert.Equal(0, cachedAfter.Owner);
+            Assert.Equal(500, cachedAfter.Price);
+            Assert.Equal(0, cachedAfter.Reserve);
+            Assert.Equal(0, cachedAfter.Revision);
+            Assert.False(cachedAfter.Auto);
+            Assert.Empty(cachedAfter.Joined);
+            Assert.Equal(0, Service<AuctionStore>().Get(row.Id)!.Owner);
+        }
+        finally { accounts.BeforeCommitForTest = null; }
+
+        await Service<AuctionService>().ProcessPrebuysAsync();
+        var committed = Service<AuctionStore>().Get(row.Id)!;
+        Assert.Equal(role, committed.Owner);
+        Assert.Equal(800, committed.Reserve);
+        Assert.Empty(Mailbox(alice).Letters);
     }
 }

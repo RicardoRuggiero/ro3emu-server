@@ -44,6 +44,69 @@ public sealed class InvItem
         StringAttrs = StringAttrs == null ? null : new(StringAttrs), BindType = BindType, BindExpire = BindExpire, IsLocked = IsLocked,
         Enchantments = Enchantments.ToDictionary(p => p.Key, p => new ItemEnchantment { Attr = new(p.Value.Attr), GetTime = p.Value.GetTime }),
     };
+
+    /// <summary>Takes <paramref name="source"/>'s values (not its guid), sharing its dictionaries.</summary>
+    internal void CopyFrom(InvItem source)
+    {
+        Entry = source.Entry; Stack = source.Stack; Pack = source.Pack; Sort = source.Sort; Grid = source.Grid;
+        IsLocked = source.IsLocked; Attrs = source.Attrs; StringAttrs = source.StringAttrs;
+        BindType = source.BindType; BindExpire = source.BindExpire; Enchantments = source.Enchantments;
+    }
+
+    /// <summary>True when two snapshots have identical persisted values, without JSON serialization.</summary>
+    internal static bool SamePersistedValue(InvItem a, InvItem b, bool ignoreStack = false)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a.Guid != b.Guid || a.Entry != b.Entry || (!ignoreStack && a.Stack != b.Stack) || a.Pack != b.Pack
+            || a.Sort != b.Sort || a.Grid != b.Grid || a.IsLocked != b.IsLocked
+            || a.BindType != b.BindType || a.BindExpire != b.BindExpire) return false;
+        if (!SameDict(a.Attrs, b.Attrs) || !SameDict(a.StringAttrs, b.StringAttrs)) return false;
+        if (a.Enchantments.Count != b.Enchantments.Count) return false;
+        foreach (var (k, v) in a.Enchantments)
+            if (!b.Enchantments.TryGetValue(k, out var ov) || v.GetTime != ov.GetTime || !SameDict(v.Attr, ov.Attr))
+                return false;
+        return true;
+    }
+
+    /// <summary>A 64-bit digest of the persisted value without the stack: equal values give equal digests (dictionary
+    /// order does not count). An in-memory guard only (string hashes are per process), never stored.</summary>
+    internal static ulong PersistedFingerprint(InvItem item)
+    {
+        ulong h = Mix(0x9E3779B97F4A7C15UL, (ulong)item.Guid);
+        h = Mix(h, (ulong)item.Entry); h = Mix(h, (ulong)item.Pack); h = Mix(h, (ulong)item.Sort); h = Mix(h, (ulong)item.Grid);
+        h = Mix(h, item.IsLocked ? 1UL : 0UL); h = Mix(h, (ulong)item.BindType); h = Mix(h, (ulong)item.BindExpire);
+        ulong attrs = 0, strings = 0, enchants = 0;
+        if (item.Attrs != null) foreach (var (k, v) in item.Attrs) attrs += Mix((ulong)k, (ulong)v);
+        if (item.StringAttrs != null) foreach (var (k, v) in item.StringAttrs) strings += Mix((ulong)k, (ulong)StringComparer.Ordinal.GetHashCode(v));
+        foreach (var (k, v) in item.Enchantments)
+        {
+            ulong attr = 0;
+            foreach (var (a, b) in v.Attr) attr += Mix((ulong)a, (ulong)b);
+            enchants += Mix(Mix((ulong)k, (ulong)v.GetTime), Mix(attr, (ulong)v.Attr.Count));
+        }
+        h = Mix(h, Mix(attrs, (ulong)(item.Attrs?.Count ?? 0)));
+        h = Mix(h, Mix(strings, (ulong)(item.StringAttrs?.Count ?? 0)));
+        return Mix(h, Mix(enchants, (ulong)item.Enchantments.Count));
+    }
+
+    private static ulong Mix(ulong h, ulong v)
+    {
+        ulong z = h ^ (v + 0x9E3779B97F4A7C15UL + (h << 6) + (h >> 2));
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+        return z ^ (z >> 31);
+    }
+
+    private static bool SameDict<TValue>(Dictionary<int, TValue>? a, Dictionary<int, TValue>? b)
+    {
+        int ac = a?.Count ?? 0, bc = b?.Count ?? 0;
+        if (ac != bc) return false;
+        if (ac == 0) return true;
+        var cmp = EqualityComparer<TValue>.Default;
+        foreach (var (k, v) in a!)
+            if (!b!.TryGetValue(k, out var ov) || !cmp.Equals(v, ov)) return false;
+        return true;
+    }
 }
 
 /// <summary>One persisted EnchantAttr: actual rolled stats and acquisition time, separate from itemInfos.</summary>

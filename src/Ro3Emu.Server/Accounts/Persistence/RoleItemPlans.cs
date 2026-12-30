@@ -32,6 +32,8 @@ internal sealed class RoleItemPlan : DbPlan
     internal override IReadOnlyList<RoleRevisionKey> RoleWrites => [.. _parts.SelectMany(part => part.RoleWrites).Distinct()];
     internal override IReadOnlyList<long> RolePins => [.. _guards.Concat(_parts).SelectMany(part => part.RolePins).Distinct()];
     internal override IReadOnlyList<OwnerRevisionKey> EntityWrites => [.. _parts.SelectMany(part => part.EntityWrites).Distinct()];
+    internal override IReadOnlyList<(OwnerRevisionKey Key, long Role)> RoleEntityWrites =>
+        [.. _parts.SelectMany(part => part.RoleEntityWrites).Distinct()];
     internal override IReadOnlyList<OwnerRevisionKey> EntityDeltaWrites =>
         [.. _parts.SelectMany(part => part.EntityDeltaWrites).Distinct()];
     internal override IReadOnlyList<RoleRevisionKey> MutatedRoleWrites(object? result)
@@ -82,7 +84,14 @@ public sealed class RoleItemPlanBuilder
     private EventEconomyMutation? _eventEconomy;
     private bool _asyncSubmitted;
 
+    /// <summary>An entity revision this capture already has (a market capture reads them ahead, MarketReadNeeded), or null to
+    /// read it now.</summary>
+    internal Func<OwnerRevisionKey, OwnerRevisionValue?>? EntitySource { get; set; }
+
     public RoleItemPlanBuilder() { }
+    /// <summary>The parts staged so far (stage C3 decides from them whether a kill can be deferred).</summary>
+    internal IReadOnlyList<DbPlan> StagedParts => _parts;
+    internal EconomyMutation? Economy => _economy;
     internal RoleItemPlanBuilder(AccountStore accounts) => _accounts = accounts;
 
     /// <summary>Capture an initiating role's lifecycle without pretending its parts changed.</summary>
@@ -143,7 +152,7 @@ public sealed class RoleItemPlanBuilder
             if (source is { } captured && captured != prior) throw new OwnerRevisionConflictException();
             return prior;
         }
-        var value = source ?? (_accounts ?? throw new InvalidOperationException("Entity capture needs a bound AccountStore."))
+        var value = source ?? EntitySource?.Invoke(key) ?? (_accounts ?? throw new InvalidOperationException("Entity capture needs a bound AccountStore."))
             .ReadSync<OwnerRevisionValue>(new OwnerRevisionReadPlan(key));
         _entities.Add(key, value);
         return value;
@@ -213,7 +222,7 @@ public sealed class RoleItemPlanBuilder
             CaptureEntity(key);
     }
 
-    // C/D 16: an attached role's vector comes from its owner, which records every commit made on the loop (exact for
+    // An attached role's vector comes from its owner, which records every commit made on the loop (exact for
     // parts written under a reservation: legacy captures saw 6500 hits and 0 stale vectors in S1; commits made off the loop mark their roles, see
     // AccountStore.RecordResolvedCommit). Parts the writer's
     // lazy lane commits outside reservations (public position, settings) are still read from SQL.
@@ -238,7 +247,15 @@ public sealed class RoleItemPlanBuilder
         var key = (role, column);
         if (!_blobs.TryGetValue(key, out var value))
         {
-            var original = accounts.ReadSync<RoleBlobSnapshot>(new RoleBlobSnapshotRead(role, column));
+            RoleBlobSnapshot original;
+            if (accounts.Snapshots.TryBlob(role, column, out var cached))
+                original = new RoleBlobSnapshot(true, cached, _expected[role]);
+            else
+            {
+                long seq = accounts.Snapshots.Sequence;
+                original = accounts.ReadSync<RoleBlobSnapshot>(new RoleBlobSnapshotRead(role, column));
+                if (original.Exists) accounts.Snapshots.CacheBlob(role, column, original.Value, seq);
+            }
             Guard(new RoleBlobGuardPlan(role, column, original));
             _blobs.Add(key, value = original.Value);
         }
@@ -269,6 +286,9 @@ public sealed class RoleItemPlanBuilder
     internal int Items(long role, IReadOnlyList<InvItem> value) => Add(new ItemSnapshotWritePlan(role, value));
     internal int ItemDelta(long role, IReadOnlyList<InvItem> before, IReadOnlyList<InvItem> after) =>
         Add(new ItemDeltaWritePlan(role, before, after));
+    /// <summary>Stage C2: the bag rows of a field-kill checkpoint, valid only under its economy envelope.</summary>
+    internal int FieldCheckpointItems(long role, IReadOnlyList<(InvItem Before, InvItem After)> grown, IReadOnlyList<InvItem> created) =>
+        Add(new FieldCheckpointItemPlan(role, grown, created));
     internal int ItemUpdate(InvItem value) => Add(new ItemWritePlan(ItemWriteKind.Update, items: [value]));
     internal int FriendMetadata(long role, byte[] value) => Add(new FriendGiftWritePlan(role, 0, value, 0));
     internal int FriendIntimacy(long role, long other, int value) => Add(new FriendGiftWritePlan(role, other, null, value));
@@ -290,7 +310,7 @@ public sealed class RoleItemPlanBuilder
         return this;
     }
 
-    /// <summary>Bind a copied E03 intent after all nested append/purge plans have staged their exact sinks.</summary>
+    /// <summary>Bind a copied escrow economy intent after all nested append/purge plans have staged their exact sinks.</summary>
     public RoleItemPlanBuilder WithEscrowEconomy(EscrowEconomyIntent intent)
     {
         ArgumentNullException.ThrowIfNull(intent);
@@ -304,7 +324,7 @@ public sealed class RoleItemPlanBuilder
         return this;
     }
 
-    /// <summary>Capture an expired attachment removed by a nested mail helper before its parent binds E03.</summary>
+    /// <summary>Capture an expired attachment removed by a nested mail helper before its parent binds escrow economics.</summary>
     public void EscrowSink(EconomyAsset asset, long quantity, EconomyReason reason,
         EconomyCompartment? compartment = null, EconomyOwner? owner = null)
     {
@@ -314,7 +334,7 @@ public sealed class RoleItemPlanBuilder
         _escrowSinks.Add((asset, quantity, reason, compartment, owner));
     }
 
-    /// <summary>Bind E05d semantic effects to already-staged typed owner children.</summary>
+    /// <summary>Bind semantic economy effects to already-staged typed owner children.</summary>
     public RoleItemPlanBuilder WithEconomy(EconomyEnvelope envelope)
     {
         if (HasEconomy || _escrowSinks.Count != 0) throw new InvalidOperationException("Economy envelope is already set.");
@@ -330,7 +350,7 @@ public sealed class RoleItemPlanBuilder
         _escrowEconomy is not null || _eventEconomy is not null;
     internal bool HasCharacterFamilyEconomy => _economy is not null && CharacterFamilyEconomy.IsKind(_economy.CommandKind);
 
-    /// <summary>E05e opts in only converted event commands; remaining families keep their existing guarded route.</summary>
+    /// <summary>Opts in only converted event economy commands; remaining families keep their existing guarded route.</summary>
     public RoleItemPlanBuilder WithEventEconomy(EventEconomyMutation mutation)
     {
         if (HasEconomy || _escrowSinks.Count != 0) throw new InvalidOperationException("Economy envelope is already set.");
@@ -345,6 +365,8 @@ public sealed class RoleItemPlanBuilder
         var plan = Build(accounts, label, expect: !HasEconomy);
         if (_economy?.IsProgression == true)
             _economy = _economy.BindProgressionPlan(EventPlanFingerprint.Capture(plan));
+        if (_economy?.CommandKind == EconomyMutation.FieldCheckpoint)
+            _economy = _economy.BindCheckpointPlan(EventPlanFingerprint.Capture(plan));
         if (_escrowEconomy is not null)
         {
             var escrowSubmitted = new EscrowEconomyTransactionPlan(plan, _escrowEconomy, accounts.EscrowCatalog,
@@ -380,8 +402,8 @@ public sealed class RoleItemPlanBuilder
             Apply(plain);
             return plain;
         }
-        // E01: the economy envelope carries the captured vectors and resolves an unknown outcome from its receipt.
-        // Envelopes: E05d semantic, 13c progression, E05b/13a family, E04 reward, 13e owned exchange and E01 NPC.
+        // The economy envelope carries the captured vectors and resolves an unknown outcome from its receipt.
+        // Envelopes: semantic, progression, family, reward, owned exchange, and NPC purchase.
         DbPlan submitted = _economyEnvelope is { } envelope
             ? new EconomyEnvelopePlan(plan, envelope, accounts.EconomyCatalog,
                 accounts.ConsumeEconomyAcknowledgementFaultForTest())
@@ -402,12 +424,11 @@ public sealed class RoleItemPlanBuilder
             {
                 if (accounts.ConsumeEconomyResolutionFaultForTest())
                     throw new IOException("Test-only economy receipt resolution failure.");
-                int expectedIds = _parts.Count > 0 && _parts[0] is ItemDeltaWritePlan delta
-                    ? delta.ExpectedReceiptCount : -1;
+                int expectedIds = ItemReceiptPlans.ExpectedIds(_parts.Count > 0 ? _parts[0] : null);
                 resolved = _economyEnvelope is { } e05
                     ? accounts.ReadSync<object?[]?>(new EconomyEnvelopeResolveReadPlan(e05, _parts.Count))
                     : accounts.ReadSync<object?[]?>(new EconomyReceiptResolveReadPlan(_economy!, expectedIds,
-                        _economy!.IsFamily || _economy.IsProgression ? _parts.Count : 0));
+                        _economy!.IsFamily || _economy.IsProgression ? _parts.Count : 0, CheckpointRows));
             }
             catch (EconomyOperationConflictException) { throw; }
             catch (Exception readError)
@@ -418,13 +439,14 @@ public sealed class RoleItemPlanBuilder
             receipts = resolved;
             accounts.RecordResolvedCommit(submitted, receipts);
         }
+        RequireCheckpointRows(receipts);
         Apply(receipts);
         return receipts;
     }
 
     /// <summary>All captured participants, including read guards. WholeRole preserves legacy
     /// hook compatibility while removing unrelated roles from market/auction operations. An entity that is only a
-    /// read guard is held shared (C/D 16, S3: market queries serialized behind each other on the collection key);
+    /// read guard is held shared (otherwise market queries serialize behind each other on the collection key);
     /// a written one exclusively. The guard's revision check still refuses a read that a writer overtook.</summary>
     internal Game.Ownership.ReservationKey[] ReservationKeys
     {
@@ -450,97 +472,140 @@ public sealed class RoleItemPlanBuilder
             _economy.CommandKind != "npc-shop-buy" && !_economy.CommandKind.StartsWith("cd13e/", StringComparison.Ordinal))
             throw new NotSupportedException("The economic command has no asynchronous owner adapter.");
         _asyncSubmitted = true;
+        var blobSaves = BeginBlobSaves(accounts);
+        bool writeThrough = false;
         DbPlan submitted;
         object?[] receipts;
-        if (_escrowEconomy is not null)
+        try
         {
-            var plan = Build(accounts, label, expect: false);
-            submitted = new EscrowEconomyTransactionPlan(plan, _escrowEconomy, accounts.EscrowCatalog,
-                accounts.ConsumeEconomyAcknowledgementFaultForTest());
-            if (_expected.Count != 0) submitted.Expect(_expected.Values);
-            if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
-            receipts = await accounts.WriteEscrowEconomyAsync(submitted, _escrowEconomy, plan);
-        }
-        else if (_economyEnvelope is { } envelope)
-        {
-            // E05d semantic envelope on the owned path; an ambiguous outcome resolves from its receipt.
-            submitted = new EconomyEnvelopePlan(Build(accounts, label, expect: false), envelope, accounts.EconomyCatalog,
-                accounts.ConsumeEconomyAcknowledgementFaultForTest());
-            if (_expected.Count != 0) submitted.Expect(_expected.Values);
-            if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
-            try { receipts = await accounts.WriteOwnedAsync<object?[]>(submitted); }
-            catch (Exception original) when (original is not (EconomyOperationConflictException or DbQueueFullException))
+            if (_escrowEconomy is not null)
             {
-                object?[]? resolved;
-                try
-                {
-                    if (accounts.ConsumeEconomyResolutionFaultForTest())
-                        throw new IOException("Test-only economy receipt resolution failure.");
-                    resolved = await accounts.ReadAsync<object?[]?>(new EconomyEnvelopeResolveReadPlan(envelope, _parts.Count));
-                }
-                catch (Exception readError)
-                {
-                    accounts.RequireOwnerRecovery(submitted);
-                    throw new EconomyOutcomeUnknownException(envelope.OperationId, original, readError);
-                }
-                if (resolved is null) throw;
-                receipts = resolved;
-                accounts.RecordResolvedCommit(submitted, receipts);
+                var plan = Build(accounts, label, expect: false);
+                submitted = new EscrowEconomyTransactionPlan(plan, _escrowEconomy, accounts.EscrowCatalog,
+                    accounts.ConsumeEconomyAcknowledgementFaultForTest());
+                if (_expected.Count != 0) submitted.Expect(_expected.Values);
+                if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
+                receipts = await accounts.WriteEscrowEconomyAsync(submitted, _escrowEconomy, plan);
             }
+            else if (_economyEnvelope is { } envelope)
+            {
+                // Semantic economy envelope on the owned path; an ambiguous outcome resolves from its receipt.
+                submitted = new EconomyEnvelopePlan(Build(accounts, label, expect: false), envelope, accounts.EconomyCatalog,
+                    accounts.ConsumeEconomyAcknowledgementFaultForTest());
+                if (_expected.Count != 0) submitted.Expect(_expected.Values);
+                if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
+                try { receipts = await accounts.WriteOwnedAsync<object?[]>(submitted); }
+                catch (Exception original) when (original is not (EconomyOperationConflictException or DbQueueFullException))
+                {
+                    object?[]? resolved;
+                    try
+                    {
+                        if (accounts.ConsumeEconomyResolutionFaultForTest())
+                            throw new IOException("Test-only economy receipt resolution failure.");
+                        resolved = await accounts.ReadAsync<object?[]?>(new EconomyEnvelopeResolveReadPlan(envelope, _parts.Count));
+                    }
+                    catch (Exception readError)
+                    {
+                        accounts.RequireOwnerRecovery(submitted);
+                        throw new EconomyOutcomeUnknownException(envelope.OperationId, original, readError);
+                    }
+                    if (resolved is null) throw;
+                    receipts = resolved;
+                    accounts.RecordResolvedCommit(submitted, receipts);
+                }
+            }
+            else if (_eventEconomy is not null)
+            {
+                // Event economy envelope; it retains its own typed replay and source validation.
+                submitted = new EventEconomyTransactionPlan(Build(accounts, label, expect: false), _eventEconomy,
+                    accounts.ConsumeEconomyAcknowledgementFaultForTest());
+                if (_expected.Count != 0) submitted.Expect(_expected.Values);
+                if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
+                receipts = await accounts.WriteOwnedAsync<object?[]>(submitted);
+            }
+            else if (_economy is null)
+            {
+                submitted = Build(accounts, label, Guid.NewGuid().ToString("N"));
+                receipts = await accounts.WriteOwnedAsync<object?[]>(submitted);
+            }
+            else if (_economy.IsProgression)
+            {
+                var plan = Build(accounts, label, expect: false);
+                _economy = _economy.BindProgressionPlan(EventPlanFingerprint.Capture(plan));
+                submitted = new ProgressionEconomyTransactionPlan(plan, _economy,
+                    accounts.ConsumeEconomyAcknowledgementFaultForTest());
+                if (_expected.Count != 0) submitted.Expect(_expected.Values);
+                if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
+                receipts = await accounts.WriteFamilyEconomyAsync(submitted, _economy,
+                    ((ItemDeltaWritePlan)_parts[0]).ExpectedReceiptCount, _parts.Count);
+            }
+            else if (_economy.IsFamily || _economy.CommandKind is "npc-shop-buy" or EconomyMutation.FieldCheckpoint)
+            {
+                // Family, NPC and field-checkpoint envelopes own their receipt and resolve ambiguous acknowledgements by
+                // reading it (a checkpoint's in-memory gains cannot be reloaded from anywhere else).
+                var child = Build(accounts, label, expect: false);
+                if (_economy.CommandKind == EconomyMutation.FieldCheckpoint)
+                    _economy = _economy.BindCheckpointPlan(EventPlanFingerprint.Capture(child));
+                bool fault = accounts.ConsumeEconomyAcknowledgementFaultForTest();
+                submitted = _economy.IsFamily
+                    ? new FamilyEconomyTransactionPlan(child, _economy, fault)
+                    : new EconomyTransactionPlan(child, _economy, fault);
+                if (_expected.Count != 0) submitted.Expect(_expected.Values);
+                if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
+                receipts = await accounts.WriteFamilyEconomyAsync(submitted, _economy,
+                    ItemReceiptPlans.ExpectedIds(_parts[0]), _economy.IsFamily ? _parts.Count : 0, CheckpointRows);
+            }
+            else
+            {
+                // Reward economy envelope on the owned asynchronous path.
+                submitted = new EconomyTransactionPlan(Build(accounts, label, expect: false), _economy,
+                    accounts.ConsumeEconomyAcknowledgementFaultForTest(), owned: true);
+                if (_expected.Count != 0) submitted.Expect(_expected.Values);
+                if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
+                receipts = _economy.CommandKind.StartsWith("cd13e/", StringComparison.Ordinal)
+                    ? await accounts.WriteFamilyEconomyAsync(submitted, _economy,
+                        ItemReceiptPlans.ExpectedIds(_parts[0]), _parts.Count)
+                    : await accounts.WriteOwnedAsync<object?[]>(submitted);
+            }
+            // Only a commit that ran this transaction's statements wrote its declared bytes: a replayed or receipt-resolved
+            // outcome may be older than what SQL holds now, so its bytes are neither cached nor remembered.
+            writeThrough = accounts.RanStatements(submitted);
         }
-        else if (_eventEconomy is not null)
-        {
-            // E05e is a further envelope; it retains its own typed replay and source validation.
-            submitted = new EventEconomyTransactionPlan(Build(accounts, label, expect: false), _eventEconomy,
-                accounts.ConsumeEconomyAcknowledgementFaultForTest());
-            if (_expected.Count != 0) submitted.Expect(_expected.Values);
-            if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
-            receipts = await accounts.WriteOwnedAsync<object?[]>(submitted);
-        }
-        else if (_economy is null)
-        {
-            submitted = Build(accounts, label, Guid.NewGuid().ToString("N"));
-            receipts = await accounts.WriteOwnedAsync<object?[]>(submitted);
-        }
-        else if (_economy.IsProgression)
-        {
-            var plan = Build(accounts, label, expect: false);
-            _economy = _economy.BindProgressionPlan(EventPlanFingerprint.Capture(plan));
-            submitted = new ProgressionEconomyTransactionPlan(plan, _economy,
-                accounts.ConsumeEconomyAcknowledgementFaultForTest());
-            if (_expected.Count != 0) submitted.Expect(_expected.Values);
-            if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
-            receipts = await accounts.WriteFamilyEconomyAsync(submitted, _economy,
-                ((ItemDeltaWritePlan)_parts[0]).ExpectedReceiptCount, _parts.Count);
-        }
-        else if (_economy.IsFamily || _economy.CommandKind == "npc-shop-buy")
-        {
-            // E05a/b and E01 keep their original receipt shapes and resolve ambiguous acknowledgements.
-            var child = Build(accounts, label, expect: false);
-            bool fault = accounts.ConsumeEconomyAcknowledgementFaultForTest();
-            submitted = _economy.IsFamily
-                ? new FamilyEconomyTransactionPlan(child, _economy, fault)
-                : new EconomyTransactionPlan(child, _economy, fault);
-            if (_expected.Count != 0) submitted.Expect(_expected.Values);
-            if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
-            receipts = await accounts.WriteFamilyEconomyAsync(submitted, _economy,
-                ((ItemDeltaWritePlan)_parts[0]).ExpectedReceiptCount, _economy.IsFamily ? _parts.Count : 0);
-        }
-        else
-        {
-            // E04 reward envelope on the owned asynchronous path.
-            submitted = new EconomyTransactionPlan(Build(accounts, label, expect: false), _economy,
-                accounts.ConsumeEconomyAcknowledgementFaultForTest(), owned: true);
-            if (_expected.Count != 0) submitted.Expect(_expected.Values);
-            if (_entities.Count != 0) submitted.ExpectEntities(_entities.Values);
-            receipts = _economy.CommandKind.StartsWith("cd13e/", StringComparison.Ordinal)
-                ? await accounts.WriteFamilyEconomyAsync(submitted, _economy,
-                    _parts[0] is ItemDeltaWritePlan ownedDelta ? ownedDelta.ExpectedReceiptCount : -1, _parts.Count)
-                : await accounts.WriteOwnedAsync<object?[]>(submitted);
-        }
+        finally { EndBlobSaves(accounts, blobSaves, writeThrough); }
+        RequireCheckpointRows(receipts);
         try { Apply(receipts); publish?.Invoke(receipts); }
         catch { accounts.RequireOwnerRecovery(submitted, _economy?.OperationId ?? _economyEnvelope?.OperationId ?? _eventEconomy?.OperationId ?? _escrowEconomy?.OperationId); throw; }
         return receipts;
+    }
+
+    private List<(long Role, string Column, byte[] Value, object Token)>? BeginBlobSaves(AccountStore accounts)
+    {
+        Dictionary<(long, string), byte[]>? latest = null;
+        foreach (var part in _parts)
+            foreach (var (role, column, value) in part.WrittenBlobs)
+                (latest ??= [])[(role, column)] = value;
+        if (latest == null) return null;
+        // Another part of the transaction writing the same column without known bytes (KillTaskProgressPlan's task_followup
+        // after a card sight's blob, issue #676) leaves SQL with a value no part declared: neither cache it nor remember its
+        // hash, or every later read is served stale bytes and its guard fails, and an equal later save would be skipped.
+        foreach (var part in _parts)
+        {
+            var known = part.WrittenBlobs;
+            foreach (var write in part.RoleWrites)
+                if (!known.Any(b => b.Role == write.RoleId && b.Column == write.Part)) latest.Remove((write.RoleId, write.Part));
+        }
+        if (latest.Count == 0) return null;
+        var saves = new List<(long, string, byte[], object)>(latest.Count);
+        foreach (var ((role, column), value) in latest)
+            saves.Add((role, column, value, accounts.Snapshots.BeginSave(role, column)));
+        return saves;
+    }
+
+    private static void EndBlobSaves(AccountStore accounts, List<(long Role, string Column, byte[] Value, object Token)>? saves, bool committed)
+    {
+        if (saves == null) return;
+        foreach (var (role, column, value, token) in saves)
+            accounts.Snapshots.EndSave(role, column, token, value, committed);
     }
 
     private void Apply(object?[] receipts)
@@ -548,8 +613,22 @@ public sealed class RoleItemPlanBuilder
         for (int i = 0; i < receipts.Length; i++) _apply[i]?.Invoke(receipts[i]);
     }
 
+    /// <summary>A resolved or replayed checkpoint receipt names the rows this builder's checkpoint holds, or it is
+    /// another operation's outcome.</summary>
+    private FieldCheckpointItemPlan? CheckpointRows => _parts.Count > 0 ? _parts[0] as FieldCheckpointItemPlan : null;
+
+    private void RequireCheckpointRows(object?[] receipts)
+    {
+        if (_parts.Count > 0 && _parts[0] is FieldCheckpointItemPlan rows && (receipts.Length == 0 || !rows.Wrote(receipts[0])))
+            throw new EconomyOperationConflictException("Committed checkpoint wrote other item rows.");
+    }
+
     private RoleItemPlan Build(AccountStore accounts, string label, string? operationId = null, bool expect = true)
     {
+        if (_parts.Any(part => part is FieldCheckpointItemPlan) &&
+            (_economy?.CommandKind != EconomyMutation.FieldCheckpoint || _parts[0] is not FieldCheckpointItemPlan ||
+                _parts.Count(part => part is FieldCheckpointItemPlan) != 1))
+            throw new InvalidOperationException("Checkpoint item rows are written only as the first part of a field checkpoint.");
         var plan = new RoleItemPlan(_parts, label, _guards, operationId);
         plan.ResolveRoleWrites(accounts);
         if (plan.RolePins.Any(role => !_expected.ContainsKey(role)) ||
@@ -583,7 +662,9 @@ internal static class RoleColumns
         "life_runtime", "season_talent", "season_page", "season_page_meta", "season_refine", "pets", "mounts",
         "wardrobe", "totems", "totem_refine_epoch", "genre", "skill_plans", "pet_books", "equip_levels",
         "equip_plans", "auto_decompose", "bag_state", "stat_plans", "world_state", "emblems", "guild_info",
-        "job_exp_catchup", "mailbox", "auction", "tasks", "task_runtime", "task_followup", "wild_afk", "career_special", "heroic_spirit", "paragon", "title", "area_concur", "growth_class", "first_heart", "personal", "personal_upvote", "popularity", "social_outfit", "emoji_info", "gifts", "barroom", "gm_state"
+        "job_exp_catchup", "offline_buffs", "mailbox", "auction", "tasks", "task_runtime", "task_followup", "wild_afk",
+        "career_special", "heroic_spirit", "paragon", "title", "area_concur", "growth_class", "first_heart", "personal",
+        "personal_upvote", "popularity", "social_outfit", "emoji_info", "gifts", "barroom", "gm_state"
     };
 
     internal static void Validate(string column)
@@ -596,6 +677,7 @@ internal sealed class RoleBlobReadPlan(long role, string column) : DbReadPlan
 {
     internal override int Bytes => 128;
     internal override string Label => "role/read-blob";
+    internal override string WaitLabel => Label + ":" + column;
     internal override object? Execute(SqliteConnection db, SqliteTransaction tx)
     {
         RoleColumns.Validate(column);
@@ -610,7 +692,9 @@ internal sealed class RoleBlobWritePlan : DbPlan
     private readonly long _role;
     private readonly string _column;
     private readonly byte[] _value;
+    internal long RoleId => _role;
     internal string Column => _column;
+    internal byte[] Value => _value;
 
     internal RoleBlobWritePlan(long role, string column, byte[] value)
     {
@@ -619,7 +703,9 @@ internal sealed class RoleBlobWritePlan : DbPlan
     }
     internal override int Bytes => 128 + _value.Length;
     internal override string Label => "role/write-blob";
+    internal override string WaitLabel => Label + ":" + _column;
     internal override IReadOnlyList<RoleRevisionKey> RoleWrites => [RevisionStore.Role(_role, _column)];
+    internal override IReadOnlyList<(long Role, string Column, byte[] Value)> WrittenBlobs => [(_role, _column, _value)];
     internal override object Execute(SqliteConnection db, SqliteTransaction tx)
     {
         using var cmd = DbSql.Command(db, tx, $"UPDATE role SET {_column}=$value WHERE id=$id");
@@ -708,16 +794,28 @@ internal sealed class ItemSnapshotWritePlan : DbPlan
     internal override IReadOnlyList<RoleRevisionKey> RoleWrites => [RevisionStore.Role(_role, RevisionStore.Inventory)];
     internal override object Execute(SqliteConnection db, SqliteTransaction tx)
     {
-        var old = new HashSet<long>();
-        using (var query = DbSql.Command(db, tx, "SELECT guid FROM item WHERE role_id=$r"))
+        var existing = new Dictionary<long, ItemValue>();
+        using (var query = DbSql.Command(db, tx, "SELECT guid,entry,stack,pack,sort,grid,attrs,is_locked,enchantments,str_attrs,bind_type,bind_expire FROM item WHERE role_id=$r"))
         {
             query.Parameters.AddWithValue("$r", _role);
             using var reader = query.ExecuteReader();
-            while (reader.Read()) old.Add(reader.GetInt64(0));
+            while (reader.Read())
+            {
+                long g = reader.GetInt64(0);
+                existing[g] = new ItemValue(g, reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3),
+                    reader.GetInt64(4), reader.GetInt32(5),
+                    reader.IsDBNull(6) ? null : reader.GetString(6),
+                    reader.GetBoolean(7),
+                    reader.IsDBNull(8) ? null : reader.GetString(8),
+                    reader.IsDBNull(9) ? null : reader.GetString(9),
+                    reader.GetInt32(10), reader.GetInt64(11));
+            }
         }
-        foreach (var item in _items) if (item.Guid > 0) old.Remove(item.Guid);
-        foreach (long guid in old)
+        var kept = new HashSet<long>();
+        foreach (var item in _items) if (item.Guid > 0) kept.Add(item.Guid);
+        foreach (long guid in existing.Keys)
         {
+            if (kept.Contains(guid)) continue;
             using var delete = DbSql.Command(db, tx, "DELETE FROM item WHERE guid=$id AND role_id=$r");
             delete.Parameters.AddWithValue("$id", guid); delete.Parameters.AddWithValue("$r", _role);
             delete.ExecuteNonQuery();
@@ -726,6 +824,11 @@ internal sealed class ItemSnapshotWritePlan : DbPlan
         for (int i = 0; i < _items.Length; i++)
         {
             var item = _items[i];
+            if (item.Guid > 0 && existing.TryGetValue(item.Guid, out var current) && current == item)
+            {
+                guids[i] = item.Guid;
+                continue;
+            }
             using var cmd = DbSql.Command(db, tx, item.Guid > 0
                 ? "UPDATE item SET entry=$e,stack=$s,pack=$p,sort=$o,grid=$g,attrs=$a,is_locked=$l,enchantments=$n,str_attrs=$sa,bind_type=$bt,bind_expire=$be WHERE guid=$id AND role_id=$r"
                 : "INSERT INTO item(role_id,entry,stack,pack,sort,grid,attrs,is_locked,enchantments,str_attrs,bind_type,bind_expire) VALUES($r,$e,$s,$p,$o,$g,$a,$l,$n,$sa,$bt,$be) RETURNING guid");
@@ -750,49 +853,71 @@ internal sealed class ItemSnapshotWritePlan : DbPlan
 }
 
 /// <summary>Only changed rows from a Character exchange; unrelated database items are left alone.</summary>
+/// <summary>
+/// A bag's change: the rows that changed (with their values before and after), the rows removed, and every row's guid in
+/// the new bag's order (the receipt). Unchanged rows carry only their guid: a kill adding one stack to a 1000-row bag
+/// copies one row, not the bag (it was captured twice, counted in the writer queue and fingerprinted in full).
+/// </summary>
 internal sealed class ItemDeltaWritePlan : DbPlan
 {
     private readonly long _role;
-    private readonly ItemValue[] _before, _after;
-    internal int ExpectedReceiptCount => _after.Length;
+    /// <summary>Every row of the new bag in order: its guid, 0 for a new row (its guid comes from the insert).</summary>
+    private readonly long[] _afterGuids;
+    private readonly int[] _writeIndex;
+    private readonly ItemValue[] _writeValues;
+    /// <summary>The changed rows' values before (null for a new row or one not in the old bag).</summary>
+    private readonly ItemValue?[] _writeBefore;
+    private readonly long[] _deleted;
+    internal int ExpectedReceiptCount => _afterGuids.Length;
     internal ItemDeltaWritePlan(long role, IReadOnlyList<InvItem> before, IReadOnlyList<InvItem> after)
     {
         _role = role;
-        _before = [.. before.Select(ItemValue.Capture)];
-        _after = [.. after.Select(ItemValue.Capture)];
+        var beforeByGuid = new Dictionary<long, InvItem>(before.Count);
+        foreach (var item in before) beforeByGuid[item.Guid] = item;
+        _afterGuids = new long[after.Count];
+        var index = new List<int>();
+        var values = new List<ItemValue>();
+        var previous = new List<ItemValue?>();
+        var kept = new HashSet<long>();
+        for (int i = 0; i < after.Count; i++)
+        {
+            var item = after[i];
+            _afterGuids[i] = item.Guid;
+            if (item.Guid != 0) kept.Add(item.Guid);
+            var old = item.Guid != 0 ? beforeByGuid.GetValueOrDefault(item.Guid) : null;
+            if (old != null && InvItem.SamePersistedValue(old, item)) continue;
+            index.Add(i);
+            values.Add(ItemValue.Capture(item));
+            previous.Add(old == null ? null : ItemValue.Capture(old));
+        }
+        (_writeIndex, _writeValues, _writeBefore) = ([.. index], [.. values], [.. previous]);
+        _deleted = [.. before.Select(i => i.Guid).Where(g => !kept.Contains(g))];
     }
-    internal override int Bytes => 128 + _before.Concat(_after).Sum(i => 160 + (i.Attrs?.Length ?? 0) * 2 +
-        (i.Enchantments?.Length ?? 0) * 2 + (i.StringAttrs?.Length ?? 0) * 2);
+    internal override int Bytes => 128 + _afterGuids.Length * 8 + _deleted.Length * 8 + _writeValues.Sum(i => 160 +
+        (i.Attrs?.Length ?? 0) * 2 + (i.Enchantments?.Length ?? 0) * 2 + (i.StringAttrs?.Length ?? 0) * 2);
     internal override string Label => "item/write-delta";
     internal override IReadOnlyList<RoleRevisionKey> RoleWrites => [RevisionStore.Role(_role, RevisionStore.Inventory)];
     internal override object Execute(SqliteConnection db, SqliteTransaction tx)
     {
-        var before = _before.ToDictionary(i => i.Guid);
-        var kept = _after.Where(i => i.Guid != 0).Select(i => i.Guid).ToHashSet();
-        foreach (var old in _before.Where(i => !kept.Contains(i.Guid)))
+        foreach (long guid in _deleted)
         {
             using var delete = DbSql.Command(db, tx, "DELETE FROM item WHERE guid=$id AND role_id=$r");
-            delete.Parameters.AddWithValue("$id", old.Guid);
+            delete.Parameters.AddWithValue("$id", guid);
             delete.Parameters.AddWithValue("$r", _role);
             if (delete.ExecuteNonQuery() != 1) throw new RolePlanConflictException();
         }
-        var guids = new long[_after.Length];
-        for (int i = 0; i < _after.Length; i++)
+        var guids = (long[])_afterGuids.Clone();
+        for (int w = 0; w < _writeIndex.Length; w++)
         {
-            var item = _after[i];
-            if (item.Guid != 0 && before.TryGetValue(item.Guid, out var previous) && previous == item)
-            {
-                guids[i] = item.Guid;
-                continue;
-            }
+            var item = _writeValues[w];
             using var cmd = DbSql.Command(db, tx, item.Guid == 0
                 ? "INSERT INTO item(role_id,entry,stack,pack,sort,grid,attrs,is_locked,enchantments,str_attrs,bind_type,bind_expire) VALUES($r,$e,$s,$p,$o,$g,$a,$l,$n,$sa,$bt,$be) RETURNING guid"
                 : "UPDATE item SET entry=$e,stack=$s,pack=$p,sort=$o,grid=$g,attrs=$a,is_locked=$l,enchantments=$n,str_attrs=$sa,bind_type=$bt,bind_expire=$be WHERE guid=$id AND role_id=$r");
             cmd.Parameters.AddWithValue("$r", _role);
             if (item.Guid != 0) cmd.Parameters.AddWithValue("$id", item.Guid);
             item.Bind(cmd);
-            if (item.Guid == 0) guids[i] = (long)cmd.ExecuteScalar()!;
-            else { if (cmd.ExecuteNonQuery() != 1) throw new RolePlanConflictException(); guids[i] = item.Guid; }
+            if (item.Guid == 0) guids[_writeIndex[w]] = (long)cmd.ExecuteScalar()!;
+            else if (cmd.ExecuteNonQuery() != 1) throw new RolePlanConflictException();
         }
         return guids;
     }
@@ -934,7 +1059,7 @@ internal sealed class RoleIdentityWritePlan : DbPlan
                     cmd.Parameters.AddWithValue("$face", _face); cmd.Parameters.AddWithValue("$id", _id);
                     return cmd.ExecuteNonQuery();
                 }
-            default: throw new ArgumentOutOfRangeException();
+            default: throw new InvalidOperationException("Unsupported role identity write kind.");
         }
     }
 }

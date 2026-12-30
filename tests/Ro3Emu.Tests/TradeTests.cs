@@ -7,6 +7,7 @@ using Romsg;
 using Ro3Emu.Bot;
 using Ro3Emu.Server;
 using Ro3Emu.Server.Accounts;
+using Ro3Emu.Server.Economy;
 using Ro3Emu.Server.Game;
 
 namespace Ro3Emu.Tests;
@@ -26,7 +27,7 @@ public sealed partial class TradeTests : IAsyncLifetime
         var (httpPort, microPort, gamePort) = TestPorts.FreePorts();
         _app = ServerHost.Create([], o =>
         {
-            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = httpPort; o.MicroGatePort = microPort; o.GameGatePort = gamePort;
         }, _clock);
         await _app.StartAsync();
@@ -36,7 +37,6 @@ public sealed partial class TradeTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         await _app.StopAsync(); await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -99,6 +99,12 @@ public sealed partial class TradeTests : IAsyncLifetime
         Assert.True(initial.LastRefreshTime > 0);
         Assert.Equal(6, initial.StallsNum);
         Assert.Equal(1000, initial.CreditPoint);
+        // Nothing grants Credit yet: the client's own "no Credit" state, or every top purchase fails (#609).
+        Assert.Equal(TradeService.CreditScoreRatio, initial.CreditScoreRatio);
+        await seller.SendGameAsync(TradeService.Credit, new CFindUserCreditScoreRequest());
+        var credit = (await Next(seller, TradeService.Credit, CFindUserCreditScoreResponse.Parser)).Data;
+        Assert.Equal(0, credit.CreditScoreRatio);
+        Assert.Equal(7, credit.UserCreditScoreRate); // the default 1000 is past every TradeCredibilityConfig range: top tier
 
         await Gm("seller", "!lvl 30");
         await Gm("buyer", "!lvl 30");
@@ -240,6 +246,174 @@ public sealed partial class TradeTests : IAsyncLifetime
         Assert.Contains(Items(buyer), i => i.Entry == 1450100);
     }
 
+    /// <summary>#835: TradeConfig lists 2030550 as pooled stock (_iTradeType 2), but the client buys an appraised piece by its
+    /// SKU through 32612 (LC_TradeHelper.IsTopItem). A plain piece keeps the normal route only.</summary>
+    [ClientDataTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OnlyAnAppraisedPieceOfPooledStockIsBoughtByItsSku(bool appraised)
+    {
+        await using var seller = await InWorld("Seller");
+        await using var buyer = await InWorld("Buyer");
+        await Gm("seller", "!lvl 60"); await Gm("buyer", "!lvl 60");
+        await Gm("seller", "!item 2030550 1"); await Gm("seller", "!item 2 50000");
+        await Gm("buyer", "!item 1 6000");
+        long guid = Assert.Single(Items(seller), i => i.Entry == 2030550).Guid;
+        await Stage(seller, p =>
+        {
+            var item = p.Items.Single(i => i.Guid == guid);
+            item.BindType = 0;
+            item.Attrs = appraised ? new() { [3] = 1, [100] = 1, [101] = 1 } : null; // two rolled entries: a listable appraisal
+        });
+        await seller.SendGameAsync(TradeService.PutOn, new TradePutOnItemReq
+        { ItemGuid = guid, ItemPrice = 6000, CurrencyType = 1, Quantity = 1 });
+        var listed = await Next(seller, TradeService.PutOn, TradePutOnItemResp.Parser);
+        Assert.Equal(0, listed.Result);
+        var listing = Assert.Single(listed.BoothInfos);
+
+        await buyer.SendGameAsync(TradeService.BuyTop, new TradeBuyItemsReq
+        { ItemId = 2030550, SkuId = listing.SkuId, Price = 6000, TotalPrice = 6000, TotalQuantity = 1 });
+        int result = (await Next(buyer, TradeService.BuyTop, TradeBuyItemsResp.Parser)).Result;
+        if (appraised)
+        {
+            Assert.Equal(ErrorCodes.TradePublicity, result);
+            _clock.Advance(TimeSpan.FromSeconds(1801));
+            await buyer.SendGameAsync(TradeService.BuyTop, new TradeBuyItemsReq
+            { ItemId = 2030550, SkuId = listing.SkuId, Price = 6000, TotalPrice = 6000, TotalQuantity = 1 });
+            result = (await Next(buyer, TradeService.BuyTop, TradeBuyItemsResp.Parser)).Result;
+        }
+        var delivered = (await Mail(buyer, (long)buyer.Self!.Uuid)).Where(m => m.Template == 1064).ToArray();
+        if (!appraised)
+        {
+            Assert.Equal(ErrorCodes.TradeRequest, result);
+            Assert.Empty(delivered);
+            return;
+        }
+        Assert.Equal(0, result);
+        var goods = Assert.Single(Assert.Single(delivered).Goods.Items);
+        Assert.Equal(2030550, goods.ItemEntry);
+        Assert.Equal(1, goods.ItemInfos[3].LongVal);
+    }
+
+    [ClientDataFact]
+    public async Task EquipmentAppraisedInTheGameIsBoughtByItsSku()
+    {
+        await using var seller = await InWorld("Seller");
+        await using var buyer = await InWorld("Buyer");
+        await Gm("seller", "!lvl 60"); await Gm("buyer", "!lvl 60");
+        await Gm("seller", "!quest done 10103020"); // opens appraisal
+        await Gm("seller", "!item 2030550 1"); await Gm("seller", "!item 2 50000");
+        await Gm("buyer", "!item 1 12000");
+        long guid = Items(seller).Single(i => i.Entry == 2030550).Guid;
+        await seller.SendGameAsync(AppraisalService.Appraise, new EquipAppraiseReq { ItemGuids = { guid } });
+        Assert.Equal(0, (await Next(seller, AppraisalService.Appraise, EquipAppraiseResp.Parser)).Result);
+        await seller.SendGameAsync(TradeService.PutOn, new TradePutOnItemReq
+        { ItemGuid = guid, ItemPrice = 6000, CurrencyType = 1, Quantity = 1 });
+        var listed = await Next(seller, TradeService.PutOn, TradePutOnItemResp.Parser);
+        Assert.Equal(0, listed.Result);
+        string sku = listed.BoothInfos.Single().SkuId;
+        _clock.Advance(TimeSpan.FromSeconds(1801));
+        await buyer.SendGameAsync(TradeService.BuyTop, new TradeBuyItemsReq
+        { ItemId = 2030550, SkuId = sku, Price = 6000, TotalPrice = 6000, TotalQuantity = 1 });
+        Assert.Equal(0, (await Next(buyer, TradeService.BuyTop, TradeBuyItemsResp.Parser)).Result);
+    }
+
+    /// <summary>Plain and appraised copies share the entry's SPU: a pool purchase at the same price must leave the older appraised
+    /// listing alone, and the appraised one is then sold through 32612.</summary>
+    [ClientDataFact]
+    public async Task APoolPurchaseNeverTakesTheAppraisedCopy()
+    {
+        await using var seller = await InWorld("Seller");
+        await using var buyer = await InWorld("Buyer");
+        await Gm("seller", "!lvl 60"); await Gm("buyer", "!lvl 60");
+        await Gm("seller", "!item 2030550 2"); await Gm("seller", "!item 2 50000");
+        await Gm("buyer", "!item 1 12000");
+        long[] guids = [.. Items(seller).Where(i => i.Entry == 2030550).Select(i => i.Guid)];
+        Assert.Equal(2, guids.Length);
+        await Stage(seller, p =>
+        {
+            foreach (var item in p.Items.Where(i => i.Entry == 2030550)) item.BindType = 0;
+            p.Items.Single(i => i.Guid == guids[0]).Attrs = new() { [3] = 1, [100] = 1, [101] = 1 };
+            p.Items.Single(i => i.Guid == guids[1]).Attrs = null;
+        });
+        var skus = new List<string>();
+        foreach (long guid in guids) // the appraised copy is older
+        {
+            await seller.SendGameAsync(TradeService.PutOn, new TradePutOnItemReq
+            { ItemGuid = guid, ItemPrice = 6000, CurrencyType = 1, Quantity = 1 });
+            var listed = await Next(seller, TradeService.PutOn, TradePutOnItemResp.Parser);
+            Assert.Equal(0, listed.Result);
+            skus.Add(listed.BoothInfos.Select(b => b.SkuId).Single(id => !skus.Contains(id)));
+        }
+        _clock.Advance(TimeSpan.FromSeconds(1801)); // past publicity: only the pool rule keeps the appraised copy out
+        await buyer.SendGameAsync(TradeService.BuyNormal, new TradeBuyNormalItemsReq
+        { ItemId = 2030550, SpuId = "spu-2030550", Price = 6000, TotalPrice = 12000, TotalQuantity = 2 });
+        Assert.Equal(ErrorCodes.TradeBuyFailed, (await Next(buyer, TradeService.BuyNormal, TradeBuyNormalItemsResp.Parser)).Result);
+        await buyer.SendGameAsync(TradeService.BuyNormal, new TradeBuyNormalItemsReq
+        { ItemId = 2030550, SpuId = "spu-2030550", Price = 6000, TotalPrice = 6000, TotalQuantity = 1 });
+        Assert.Equal(0, (await Next(buyer, TradeService.BuyNormal, TradeBuyNormalItemsResp.Parser)).Result);
+        var plain = Assert.Single((await Mail(buyer, (long)buyer.Self!.Uuid)), m => m.Template == 1064).Goods.Items[0];
+        Assert.False(plain.ItemInfos.ContainsKey(3) && plain.ItemInfos[3].LongVal == 1);
+        await buyer.SendGameAsync(TradeService.BuyTop, new TradeBuyItemsReq
+        { ItemId = 2030550, SkuId = skus[0], Price = 6000, TotalPrice = 6000, TotalQuantity = 1 });
+        Assert.Equal(0, (await Next(buyer, TradeService.BuyTop, TradeBuyItemsResp.Parser)).Result);
+        await buyer.SendGameAsync(TradeService.BuyTop, new TradeBuyItemsReq
+        { ItemId = 2030550, SkuId = skus[0], Price = 6000, TotalPrice = 6000, TotalQuantity = 1 });
+        Assert.Equal(ErrorCodes.TradeBuyFailed, (await Next(buyer, TradeService.BuyTop, TradeBuyItemsResp.Parser)).Result); // sold
+    }
+
+    /// <summary>A listing past its publicity whose preorders a limited maintenance pass has not settled yet is not sold directly:
+    /// its preorder is paid from it.</summary>
+    [ClientDataFact]
+    public async Task AListingWithUnsettledPreordersIsNotSoldDirectly()
+    {
+        await using var seller = await InWorld("Seller");
+        await using var first = await InWorld("First");
+        await using var second = await InWorld("Second");
+        foreach (string name in new[] { "seller", "first", "second" }) await Gm(name, "!lvl 30");
+        await Gm("seller", "!item 1450100 1"); await Gm("seller", "!item 2 50000");
+        await Gm("first", "!item 1 2000000"); await Gm("second", "!item 1 2000000");
+        long guid = Assert.Single(Items(seller), i => i.Entry == 1450100).Guid;
+        await seller.SendGameAsync(TradeService.PutOn, new TradePutOnItemReq
+        { ItemGuid = guid, ItemPrice = 2000000, CurrencyType = 1, Quantity = 1 });
+        var listing = Assert.Single((await Next(seller, TradeService.PutOn, TradePutOnItemResp.Parser)).BoothInfos);
+        await first.SendGameAsync(TradeService.Preorder, new CPreTradeTopRequest
+        { SkuId = listing.SkuId, SpuId = listing.SpuId, ItemId = 1450100, Price = 2000000, TotalPrice = 2000000, TotalQuantity = 1 });
+        Assert.Equal(0, (await Next(first, TradeService.Preorder, CPreTradeTopResponse.Parser)).Result);
+
+        // A maintenance pass settles at most 256 listings, earliest first: these matured before the real one. There are enough
+        // of them that a pass of the one-second stall timer in between does not reach it.
+        const int Early = 1024;
+        long nowMs = _clock.GetUtcNow().ToUnixTimeMilliseconds(), sellerId = (long)seller.Self!.Uuid;
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        var market = _app.Services.GetRequiredService<MarketStore>();
+        await loop.InvokeAsync(async () => Assert.Equal(0, await market.RunMaintenanceAsync(tx =>
+        {
+            tx.Economy.Source(new(EconomyAssetKind.Item, 1254013), Early, EconomyReason.GmGrant);
+            for (int i = 0; i < Early; i++)
+                tx.Put("trade_listing", $"early-{i}", new TradeService.Listing
+                {
+                    Sku = $"early-{i}", Spu = "spu-1254013", SellerId = sellerId, Entry = 1254013, Currency = 1, UnitPrice = 600,
+                    Quantity = 1, SaleTimeMs = nowMs, PublicUntilMs = nowMs + 1000, ExpiresAtMs = nowMs + 3_600_000_000,
+                    Item = new InvItem { Entry = 1254013, Stack = 1, Pack = 1 },
+                });
+            return 0;
+        })));
+        _clock.Advance(TimeSpan.FromSeconds(1801));
+        await second.SendGameAsync(TradeService.BuyTop, new TradeBuyItemsReq
+        { ItemId = 1450100, SkuId = listing.SkuId, Price = 2000000, TotalPrice = 2000000, TotalQuantity = 1 });
+        Assert.Equal(ErrorCodes.TradePublicity, (await Next(second, TradeService.BuyTop, TradeBuyItemsResp.Parser)).Result);
+        int result;
+        do // every trade message runs a maintenance pass; the listing is refused until its preorder is settled
+        {
+            await second.SendGameAsync(TradeService.BuyTop, new TradeBuyItemsReq
+            { ItemId = 1450100, SkuId = listing.SkuId, Price = 2000000, TotalPrice = 2000000, TotalQuantity = 1 });
+            result = (await Next(second, TradeService.BuyTop, TradeBuyItemsResp.Parser)).Result;
+        } while (result == ErrorCodes.TradePublicity);
+        Assert.Equal(ErrorCodes.TradeBuyFailed, result);
+        Assert.Equal(1450100, Assert.Single(await Mail(first, (long)first.Self!.Uuid), m => m.Template == 1064).Goods.Items[0].ItemEntry);
+    }
+
     [ClientDataFact]
     public async Task PublicityPreordersSettleOnceInReservationOrderAndRefundLoser()
     {
@@ -302,6 +476,7 @@ public sealed partial class TradeTests : IAsyncLifetime
         var before = await Next(first, TradeService.QueryPreorders, CPreTradeTopQueryResponse.Parser);
         Assert.Equal(PreTradeStatusEnums.Init, Assert.Single(before.Data.PreTradeOrder).Status);
         string firstOrderId = Assert.Single(before.Data.PreTradeOrder).PreTradeId;
+        Assert.InRange(Assert.Single(before.Data.PreTradeOrder).SaleBeginTime - _clock.GetUtcNow().ToUnixTimeSeconds(), 1, 1800); // Unix seconds
         await first.SendGameAsync(TradeService.RefundPreorder, new CRefundPreTradeTopRequest
         { PreTradeOrderIds = { firstOrderId, firstOrderId } });
         Assert.NotEqual(0, (await Next(first, TradeService.RefundPreorder, CRefundPreTradeTopResponse.Parser)).Errno);
@@ -358,13 +533,60 @@ public sealed partial class TradeTests : IAsyncLifetime
         Assert.Equal(0, (await Next(seller, TradeService.OwnBooth, CQueryPlayerBoothInfoResp.Parser)).Data.TotalCount);
     }
 
-    private static string RepoRoot()
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-            if (File.Exists(Path.Combine(dir.FullName, "Ro3Emu.slnx"))) return dir.FullName;
-        throw new DirectoryNotFoundException("repository root");
-    }
 
+    /// <summary>
+    /// A deleted seller's expired listing refused the whole expiry pass (its return mail cannot be admitted), so every
+    /// other seller's expired listing stayed up (live, 9 Dec 2026). The deleted seller's listing is now left untouched for
+    /// a panel restore, and the others are returned.
+    /// </summary>
+    [ClientDataFact]
+    public async Task ADeletedSellersListingDoesNotHoldBackOtherSellersExpiry()
+    {
+        await using var kept = await InWorld("Kept");
+        var gone = await InWorld("Gone");
+        long goneId = (long)gone.Self!.Uuid;
+        foreach (var (name, bot) in new[] { ("kept", kept), ("gone", gone) })
+        {
+            await Gm(name, "!lvl 30"); await Gm(name, "!item 1254013 1"); await Gm(name, "!item 2 700");
+            long guid = Assert.Single(Items(bot), i => i.Entry == 1254013).Guid;
+            await bot.SendGameAsync(TradeService.PutOn, new TradePutOnItemReq
+            { ItemGuid = guid, ItemPrice = 600, CurrencyType = 1, Quantity = 1 });
+            Assert.Equal(0, (await Next(bot, TradeService.PutOn, TradePutOnItemResp.Parser)).Result);
+        }
+        var session = _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Role?.Id == goneId);
+        var handover = _app.Services.GetRequiredService<Ro3Emu.Server.Game.Ownership.RoleHandover>();
+        var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        handover.PhaseForTest = (phase, leaving) =>
+        {
+            if (phase == "Detached" && ReferenceEquals(leaving, session)) detached.TrySetResult();
+        };
+        try
+        {
+            await gone.DisposeAsync();
+            await detached.Task.WaitAsync(Wait);
+        }
+        finally { handover.PhaseForTest = null; }
+        using (var http = new HttpClient())
+        using (var response = await http.PostAsync($"{_http}/ro3emu/account/delete-role", new FormUrlEncodedContent(
+            new Dictionary<string, string> { ["identity"] = "gone", ["credential"] = "pw", ["role"] = "Gone" })))
+        {
+            using var json = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(0, json.RootElement.GetProperty("code").GetInt32());
+        }
+
+        _clock.Advance(TimeSpan.FromHours(24) + TimeSpan.FromSeconds(1));
+        var trade = _app.Services.GetRequiredService<TradeService>();
+        await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(() => trade.TickMaintenanceAsync());
+
+        var returned = Assert.Single(await Mail(kept, (long)kept.Self!.Uuid), m => m.Template == 1067);
+        Assert.Equal(1254013, Assert.Single(returned.Goods.Items).ItemEntry);
+        using var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_dataDir, "ro3emu.db")};Mode=ReadOnly");
+        db.Open();
+        using var count = db.CreateCommand();
+        count.CommandText = "SELECT COUNT(*) FROM trade_listing WHERE seller_id=$id";
+        count.Parameters.AddWithValue("$id", goneId);
+        Assert.Equal(1L, (long)count.ExecuteScalar()!); // kept for a restore, not mailed to a deleted role
+    }
 
     private sealed class MutableClock : TimeProvider
     {
@@ -388,5 +610,167 @@ public sealed partial class TradeTests : IAsyncLifetime
         await loop.InvokeAsync(() => { market.CommittedForTest(); return Task.CompletedTask; });
         await loop.InvokeAsync(() => trade.TickMaintenanceAsync());
         Assert.Equal(passes + 1, trade.MaintenancePasses); // a market commit since the last pass
+    }
+
+    /// <summary>LC_TradeHelper.CheckCanTransactionByItem took an appraised totem only when it was rare (PublicParam.TotemIfGem
+    /// [[8,0],[6,1],[4,2]] counts skills and talent skills). The Genesis client (2026-12) also takes one whose item has a
+    /// TradeConfig row (IsAppraisedDivineTotem), and only such a totem can be traded at all, so rare or not it is listed.</summary>
+    [ClientDataTheory]
+    [InlineData(1, 1, false)]
+    [InlineData(4, 1, false)]
+    [InlineData(4, 2, true)]
+    [InlineData(8, 0, true)]
+    public async Task AnAppraisedTotemIsListedRareOrNot(int skills, int talents, bool rare)
+    {
+        await using var seller = await InWorld("Seller");
+        await Gm("seller", "!lvl 60");
+        await Gm("seller", "!item 17500101 1"); await Gm("seller", "!item 2 50000");
+        long guid = Assert.Single(Items(seller), i => i.Entry == 17500101).Guid;
+        int[] talent = [10051001, 10051002], plain = [10052014, 10052015, 10052017, 10052018, 10052019, 10052020, 10052022, 10052023];
+        int[] rolled = [.. talent.Take(talents), .. plain.Take(skills - talents)];
+        await Stage(seller, p =>
+        {
+            var item = p.Items.Single(i => i.Guid == guid);
+            item.BindType = 0;
+            item.Attrs = new() { [3] = 1 };
+            for (int i = 0; i < rolled.Length; i++) item.Attrs[240 + i] = rolled[i];
+        });
+        await seller.SendGameAsync(TradeService.PutOn, new TradePutOnItemReq
+        { ItemGuid = guid, ItemPrice = 5000, CurrencyType = 1, Quantity = 1 });
+        var listed = await Next(seller, TradeService.PutOn, TradePutOnItemResp.Parser);
+        Assert.True(skills >= talents && rare == (talents >= 2 || skills >= 8)); // the cases cover both sides of TotemIfGem
+        Assert.Equal(0, listed.Result);
+        Assert.Equal(0, Assert.Single(listed.BoothInfos).PublicityTime); // the Showing pages have no totem tab
+    }
+
+    /// <summary>Delisting a reserved listing refunds its preorder and shows it as taken off the shelf, not as a lost draw.</summary>
+    [ClientDataFact]
+    public async Task DelistingAReservedListingMarksItsPreorderOffline()
+    {
+        await using var seller = await InWorld("Seller");
+        await using var buyer = await InWorld("Buyer");
+        await Gm("seller", "!lvl 60"); await Gm("buyer", "!lvl 60");
+        await Gm("seller", "!item 1450100 1"); await Gm("seller", "!item 2 50000");
+        await Gm("buyer", "!item 1 2000000");
+        long guid = Assert.Single(Items(seller), i => i.Entry == 1450100).Guid;
+        await Stage(seller, p => p.Items.Single(i => i.Guid == guid).BindType = 0);
+        await seller.SendGameAsync(TradeService.PutOn, new TradePutOnItemReq
+        { ItemGuid = guid, ItemPrice = 2000000, CurrencyType = 1, Quantity = 1 });
+        var listing = Assert.Single((await Next(seller, TradeService.PutOn, TradePutOnItemResp.Parser)).BoothInfos);
+        await buyer.SendGameAsync(TradeService.Preorder, new CPreTradeTopRequest
+        { SkuId = listing.SkuId, SpuId = listing.SpuId, ItemId = 1450100, Price = 2000000, TotalPrice = 2000000, TotalQuantity = 1 });
+        Assert.Equal(0, (await Next(buyer, TradeService.Preorder, CPreTradeTopResponse.Parser)).Result);
+        await seller.SendGameAsync(TradeService.PutOff, new TradePutOffItemReq { ItemId = 1450100, SkuId = listing.SkuId, Quantity = 1 });
+        Assert.Equal(0, (await Next(seller, TradeService.PutOff, TradePutOffItemResp.Parser)).Result);
+        await buyer.SendGameAsync(TradeService.QueryPreorders, new CPreTradeTopQueryRequest { PageNo = 1, PageSize = 10 });
+        var orders = await Next(buyer, TradeService.QueryPreorders, CPreTradeTopQueryResponse.Parser);
+        Assert.Equal(PreTradeStatusEnums.Offline, Assert.Single(orders.Data.PreTradeOrder).Status);
+    }
+
+    /// <summary>The Showing card tabs take quality 4-6 cards; pooled (_iTradeType 2) cards are quality 3, so they have no
+    /// publicity period to sit in.</summary>
+    [ClientDataFact]
+    public async Task APooledCardIsOnSaleAtOnce()
+    {
+        await using var seller = await InWorld("Seller");
+        await Gm("seller", "!lvl 60");
+        await Gm("seller", "!item 1430100 1"); await Gm("seller", "!item 2 50000");
+        long guid = Assert.Single(Items(seller), i => i.Entry == 1430100).Guid;
+        await Stage(seller, p =>
+        {
+            var item = p.Items.Single(i => i.Guid == guid);
+            item.BindType = 0;
+            item.Attrs = new() { [530] = 1 }; // even were it a Flash card
+        });
+        await seller.SendGameAsync(TradeService.PutOn, new TradePutOnItemReq
+        { ItemGuid = guid, ItemPrice = 5000, CurrencyType = 1, Quantity = 1 });
+        var listed = await Next(seller, TradeService.PutOn, TradePutOnItemResp.Parser);
+        Assert.Equal(0, listed.Result);
+        Assert.Equal(0, Assert.Single(listed.BoothInfos).PublicityTime);
+    }
+
+    [ClientDataFact]
+    public async Task SellerCanDelistUsingBaseSkuIdAndAllInventoryFindsDivineTotems()
+    {
+        await using var seller = await InWorld("TotemSeller");
+        await using var buyer = await InWorld("TotemBuyer");
+        await Gm("totemseller", "!lvl 30"); await Gm("totembuyer", "!lvl 30");
+        await Gm("totemseller", "!item 17500101 1"); await Gm("totemseller", "!item 2 50000");
+        long guid = Assert.Single(Items(seller), i => i.Entry == 17500101).Guid;
+
+        await seller.SendGameAsync(TradeService.PutOn, new TradePutOnItemReq
+        { ItemGuid = guid, ItemPrice = 5000, CurrencyType = 1, Quantity = 1 });
+        var listed = await Next(seller, TradeService.PutOn, TradePutOnItemResp.Parser);
+        Assert.Equal(0, listed.Result);
+        var booth = Assert.Single(listed.BoothInfos);
+        Assert.False(string.IsNullOrEmpty(booth.BaseSkuId));
+        Assert.Equal(booth.SkuId, booth.BaseSkuId);
+
+        // Client queries AllInventory with special=0 (None) for Divine Totems even though SpecialTypeOf marks type 7.
+        var allReq = new CQueryAllItemInventoryInfoByItemIdRequest();
+        allReq.ItemInfo[0] = new TradeSpecialTypeInfo { Itemid = { "17500101" } };
+        await buyer.SendGameAsync(TradeService.QueryAllInventory, allReq);
+        var allResp = await Next(buyer, TradeService.QueryAllInventory, CAllItemInventoryInfoByItemIdResponse.Parser);
+        var info = Assert.Single(allResp.Data.ItemInfo[0].ItemInventoryInfos);
+        Assert.Equal(1, info.InventoryQuantity);
+
+        // Client sends CCommodityInfo.base_sku_id as TradePutOffItemReq.skuId when delisting.
+        await seller.SendGameAsync(TradeService.PutOff, new TradePutOffItemReq
+        { ItemId = 17500101, SkuId = booth.BaseSkuId, Quantity = 1 });
+        var delisted = await Next(seller, TradeService.PutOff, TradePutOffItemResp.Parser);
+        Assert.Equal(0, delisted.Result);
+        Assert.Empty(delisted.BoothInfos);
+        Assert.Contains(await Mail(seller, (long)seller.Self!.Uuid), m => m.Template == 1066);
+    }
+
+    [ClientDataFact]
+    public async Task MaturedAndExpiredListingReturnsOnlyRemainingQuantityAfterPartialPreorder()
+    {
+        await using var seller = await InWorld("Seller");
+        await using var buyer = await InWorld("Buyer");
+        await Gm("seller", "!lvl 30"); await Gm("buyer", "!lvl 30");
+        await Gm("seller", "!item 1450100 3"); await Gm("seller", "!item 2 50000");
+        await Gm("buyer", "!item 1 2000000");
+        long sellerId = (long)seller.Self!.Uuid;
+        long guid = Assert.Single(Items(seller), i => i.Entry == 1450100).Guid;
+        await seller.SendGameAsync(TradeService.PutOn, new TradePutOnItemReq
+        { ItemGuid = guid, ItemPrice = 2000000, CurrencyType = 1, Quantity = 1 });
+        var listed = await Next(seller, TradeService.PutOn, TradePutOnItemResp.Parser);
+        Assert.Equal(0, listed.Result);
+        var booth = Assert.Single(listed.BoothInfos);
+
+        // Move the seller's remaining 2 units into the same publicity listing so a single preorder fills it partially.
+        var market = _app.Services.GetRequiredService<MarketStore>();
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        Assert.Equal(0, await loop.InvokeAsync(() => market.RunMaintenanceAsync(tx =>
+        {
+            var owner = tx.Role(sellerId);
+            var extra = owner.Items.Single(i => i.Entry == 1450100);
+            owner.Items.Remove(extra);
+            var row = tx.Get<TradeService.Listing>(TradeService.Listings, booth.SkuId)!;
+            row.Quantity = 3;
+            row.Item.Stack = 3;
+            tx.Put(TradeService.Listings, row.Sku, row);
+            return 0;
+        })));
+
+        await buyer.SendGameAsync(TradeService.Preorder, new CPreTradeTopRequest
+        {
+            SkuId = booth.SkuId, SpuId = booth.SpuId, ItemId = 1450100,
+            Price = 2000000, TotalPrice = 2000000, TotalQuantity = 1,
+        });
+        Assert.Equal(0, (await Next(buyer, TradeService.Preorder, CPreTradeTopResponse.Parser)).Result);
+
+        // Jump past both publicity maturity (1800 s) and top listing expiration (168 h) so both loops hit the SKU.
+        _clock.Advance(TimeSpan.FromDays(8));
+        await seller.SendGameAsync(TradeService.OwnBooth, new QueryPlayerBoothInfoRequest());
+        Assert.Equal(0, (await Next(seller, TradeService.OwnBooth, CQueryPlayerBoothInfoResp.Parser)).Data.TotalCount);
+
+        var bought = Assert.Single(await Mail(buyer, (long)buyer.Self!.Uuid), m => m.Template == 1064);
+        Assert.Equal(1, Assert.Single(bought.Goods.Items).Stack);
+        var sellerMail = await Mail(seller, (long)seller.Self!.Uuid);
+        Assert.Single(sellerMail, m => m.Template == 1063);
+        var returned = Assert.Single(sellerMail, m => m.Template == 1067);
+        Assert.Equal(2, Assert.Single(returned.Goods.Items).Stack);
     }
 }

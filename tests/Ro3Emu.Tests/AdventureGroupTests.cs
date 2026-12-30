@@ -1,9 +1,7 @@
 using Google.Protobuf;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using Romsg;
 using Ro3Emu.Bot;
-using Ro3Emu.Server;
 using Ro3Emu.Server.Accounts;
 using Ro3Emu.Server.Game;
 
@@ -16,78 +14,34 @@ namespace Ro3Emu.Tests;
 /// </summary>
 public sealed class AdventureGroupTests : IAsyncLifetime
 {
-    private readonly string _dir = Path.Combine(Path.GetTempPath(), "ro3emu-advguild-" + Guid.NewGuid().ToString("N"));
-    private static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
-    private readonly TestClock _clock = new();
-    private WebApplication _app = null!;
-    private string _http = "";
+    private static readonly TimeSpan Wait = TestServer.DefaultWait;
+    private readonly FakeTimeProvider _clock = TestServer.CreateFakeClock(new DateTimeOffset(2026, 10, 8, 12, 0, 0, TimeSpan.Zero));
+    private TestServer _server = null!;
 
     private const long Ritual = 1010001, Prontera = 10100;
     private const int Sapling = 200033;
 
-    /// <summary>Thursday 2026-10-08 12:00 UTC.</summary>
-    private sealed class TestClock : TimeProvider
+    public async Task InitializeAsync()
     {
-        private long _seconds = new DateTimeOffset(2026, 10, 8, 12, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds();
-        public override DateTimeOffset GetUtcNow() => DateTimeOffset.FromUnixTimeSeconds(Interlocked.Read(ref _seconds));
-        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
-        public void Advance(long count) => Interlocked.Add(ref _seconds, count);
-    }
-
-    public Task InitializeAsync() => StartServerAsync();
-
-    private async Task StartServerAsync()
-    {
-        var (web, micro, game) = TestPorts.FreePorts();
-        _app = ServerHost.Create([], o =>
+        _server = await TestServer.StartClientAsync(o =>
         {
-            o.DataDir = _dir; o.GameDataDir = Path.Combine(RepoRoot(), "data");
-            o.HttpPort = web; o.MicroGatePort = micro; o.GameGatePort = game;
             o.SeasonStart = "2026-10-05"; o.PlayBook = 101;
             o.OpenContent.Enabled = true; // function 1000000 is base level 9999 in the export
             o.GuildBlockedWords = ["ban"];
         }, _clock);
-        await _app.StartAsync();
-        _http = $"http://127.0.0.1:{web}";
     }
 
-    private async Task RestartAsync()
-    {
-        await _app.StopAsync(); await _app.DisposeAsync();
-        ClearOwnPool();
-        await StartServerAsync();
-    }
+    private Task RestartAsync() => _server.RestartAsync();
 
-    private void ClearOwnPool()
-    {
-        using var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_dir, "ro3emu.db")}");
-        Microsoft.Data.Sqlite.SqliteConnection.ClearPool(db);
-    }
+    public Task DisposeAsync() => _server.DisposeAsync().AsTask();
 
-    public async Task DisposeAsync()
-    {
-        await _app.StopAsync(); await _app.DisposeAsync();
-        ClearOwnPool();
-        try { Directory.Delete(_dir, true); } catch (IOException) { }
-    }
-
-    private static string RepoRoot()
-    {
-        for (var current = new DirectoryInfo(AppContext.BaseDirectory); current != null; current = current.Parent)
-            if (File.Exists(Path.Combine(current.FullName, "Ro3Emu.slnx"))) return current.FullName;
-        throw new DirectoryNotFoundException("repository root");
-    }
-
-    private T Service<T>() where T : notnull => _app.Services.GetRequiredService<T>();
-    private Task OnLoop(Func<Task> work) => Service<GameLoop>().InvokeAsync(work);
+    private T Service<T>() where T : notnull => _server.Service<T>();
+    private Task OnLoop(Func<Task> work) => _server.OnLoopAsync(work);
     private AdventureGroupStore Store => Service<AdventureGroupStore>();
 
     private async Task<BotClient> InWorld(string name, bool create = true, int level = 40)
     {
-        var bot = new BotClient(_http, File.ReadAllText(Path.Combine(_dir, "gate_rsa_public.pem")));
-        await bot.LoginAsync(name.ToLowerInvariant(), "pw"); await bot.EnterGateAsync();
-        long role = create ? (await bot.CreateRoleAsync(name)).RoleBaseInfo.Id : bot.Roles.Single().Id;
-        await bot.EnterWorldAsync(role);
+        var bot = await _server.InWorldAsync(name, create);
         if (create && level > 0)
         {
             await Gm(bot, $"!lvl {level}");
@@ -98,34 +52,14 @@ public sealed class AdventureGroupTests : IAsyncLifetime
 
     private static long Id(BotClient bot) => (long)bot.Self!.Uuid;
 
-    private static async Task<T> Next<T>(BotClient bot, uint id, MessageParser<T> parser, Func<T, bool>? match = null)
-        where T : IMessage<T>
-    {
-        var packet = await bot.Inbox.WaitAsync(e => e.IsGame(id) && (match == null || match(parser.ParseFrom(e.Body))), Wait);
-        return parser.ParseFrom(packet.Body);
-    }
+    private static Task<T> Next<T>(BotClient bot, uint id, MessageParser<T> parser, Func<T, bool>? match = null)
+        where T : IMessage<T> => TestServer.NextAsync(bot, id, parser, match);
 
-    private async Task Gm(BotClient bot, string command)
-    {
-        using var client = new HttpClient();
-        (await client.PostAsync($"{_http}/ro3emu/gm?account={bot.Account}", Operator.Command(command))).EnsureSuccessStatusCode();
-    }
+    private Task Gm(BotClient bot, string command) => _server.GmAsync(bot, command);
 
-    private GameSession Session(BotClient bot) => Service<SessionRegistry>()
-        .All().Single(s => s.Account == bot.Account && s.Role != null);
+    private GameSession Session(BotClient bot) => _server.Session(bot);
 
-    private async Task Until(Func<bool> condition, string what)
-    {
-        var deadline = DateTime.UtcNow + Wait;
-        while (true)
-        {
-            bool done = false;
-            await OnLoop(() => { done = condition(); return Task.CompletedTask; });
-            if (done) return;
-            if (DateTime.UtcNow > deadline) throw new TimeoutException(what);
-            await Task.Delay(20);
-        }
-    }
+    private Task Until(Func<bool> condition, string what) => _server.UntilAsync(condition, what);
 
     private static async Task<NormalAdventureGroupOpeRes> Ope(BotClient bot, OpeType op, NormalOpeData data)
     {
@@ -214,6 +148,7 @@ public sealed class AdventureGroupTests : IAsyncLifetime
         long group = mine.Data.Uuid;
         Assert.Equal(AdventureGroupService.StatusHelper, mine.Data.Data.Status);
         Assert.Equal(a, Assert.Single(mine.Data.MemberData).PlayerID);
+        Assert.DoesNotContain(await RealmOrigins(), o => o.Contains("dispatcher/34000") || o.Contains("advguild/create"));
 
         // Support list and responses: bob and carol respond, alice accepts both.
         await bob.SendGameAsync(AdventureGroupService.HelperList, new PullHelperAdventureGroupListReq { Count = 200, ConditionJoinData = new ConditionJoin() });
@@ -307,6 +242,21 @@ public sealed class AdventureGroupTests : IAsyncLifetime
         await Until(() => TaskService.IsDelivered(Session(bob), 2000502), "ritual quests delivered");
     }
 
+    /// <summary>The minute's expiry: a support post past AdventureGroupHelperCreateTimeLimit (12 h) disbands under its own keys,
+    /// a fresh one stays, and the scan no longer holds the realm (fatesend 16.12: up to 23 ms with 2000 players).</summary>
+    [Fact]
+    public async Task AnExpiredSupportGroupDisbandsWithoutHoldingTheRealm()
+    {
+        await using var bob = await InWorld("Bob");
+        var stale = Seed("Stale", AdventureGroupService.StatusHelper, 9_500_000, ageSeconds: 13 * 3600);
+        var fresh = Seed("Fresh", AdventureGroupService.StatusHelper, 9_600_000);
+        _clock.Advance(TimeSpan.FromSeconds(61));
+        await _server.AdvanceAsync(TimeSpan.FromSeconds(2));
+        await Until(() => Store.Get(stale.Id) == null, "stale support group disbanded");
+        Assert.NotNull(Store.Get(fresh.Id));
+        Assert.DoesNotContain(await RealmOrigins(), o => o.Contains("AdventureGroup") || o.Contains("advguild/"));
+    }
+
     [Fact]
     public async Task SupportAndJoinApplicationsAreLimited()
     {
@@ -357,6 +307,7 @@ public sealed class AdventureGroupTests : IAsyncLifetime
         var relation = await Next(bob, AdventureGroupService.RelationSync, DBAdventureGroupRelationDataIncrement.Parser,
             n => n.HasAdventureGroupId && n.AdventureGroupId == group);
         Assert.Equal(group, relation.AdventureGroupId);
+        Assert.DoesNotContain(await RealmOrigins(), o => o.Contains("dispatcher/340") || o.Contains("advguild/"));
     }
 
     [Fact]
@@ -412,7 +363,7 @@ public sealed class AdventureGroupTests : IAsyncLifetime
         var refused = await Ope(alice, OpeType.OpeApply, new NormalOpeData { AdventureId = group });
         Assert.Equal(AdventureGroupService.ErrCooldown, refused.Result);
         Assert.InRange(refused.PunishTime, 1700, 1800);
-        _clock.Advance(1801);
+        _clock.Advance(TimeSpan.FromSeconds(1801));
         Assert.Equal(0, (await Ope(alice, OpeType.OpeApply, new NormalOpeData { AdventureId = group })).Result);
         // A kicked member has no cooldown (inferred).
         Assert.Equal(0, (await Ope(carol, OpeType.OpeApply, new NormalOpeData { AdventureId = group })).Result);
@@ -420,6 +371,16 @@ public sealed class AdventureGroupTests : IAsyncLifetime
         // The last member's leave dissolves the group.
         Assert.Equal(0, (await Ope(bob, OpeType.OpeLeave, new NormalOpeData { AdventureId = group })).Result);
         Assert.Null(Store.Get(group));
+        // Edit, nickname, transfer, kick, leave and apply reserve the group and the roles they name, not the realm.
+        Assert.DoesNotContain(await RealmOrigins(), o => o.Contains("dispatcher/340") || o.Contains("advguild/"));
+    }
+
+    private async Task<IReadOnlyList<string>> RealmOrigins()
+    {
+        var loop = Service<GameLoop>();
+        var report = System.Text.Json.JsonSerializer.SerializeToNode(
+            await loop.InvokeAsync(() => Task.FromResult(loop.Owners!.Snapshot())))!;
+        return [.. report["realmByOrigin"]!.AsObject().Select(o => o.Key)];
     }
 
     [ClientDataFact]
@@ -466,11 +427,15 @@ public sealed class AdventureGroupTests : IAsyncLifetime
         var tree = await Next(alice, AdventureGroupService.SaplingData, GetSaplingDataRes.Parser);
         Assert.Equal(1, Assert.Single(tree.SaplingDataList, x => x.AdventureId == group).WateringCount);
 
-        // Next day (05:00 boundary) the member may water again.
-        _clock.Advance(24 * 3600);
+        // Next day (05:00 boundary) the daily reset refreshes the watering quest and the member may water again.
+        _clock.Advance(TimeSpan.FromHours(24));
+        await _server.AdvanceAsync(TimeSpan.FromSeconds(2));
+        await Until(() => Session(alice).Tasks!.Infos.TryGetValue(2000000, out var t) && t.Status == TaskState.Running, "day 2 watering quest");
         Assert.Equal(0, await Result(alice, AdventureGroupService.Water,
             new WateringSaplingReq { SaplingId = sapling }, body => WateringSaplingRes.Parser.ParseFrom(body).Result));
         Assert.Equal(2, Store.Get(group)!.SaplingWatering);
+        Assert.DoesNotContain(await RealmOrigins(), o => o.Contains("dispatcher/34021") || o.Contains("advguild/"));
+        await Until(() => Store.Get(group)!.WeekMoney == 100, "day 2 watering group exp");
 
         // The weekly cap (AdventureGroupMoneyWeeklyLimit 1000) bounds what quests add.
         long gained = 0;
@@ -480,7 +445,7 @@ public sealed class AdventureGroupTests : IAsyncLifetime
                 Ro3Emu.Server.Game.Ownership.ReservationKey.Realm);
             gained = await Service<AdventureGroupService>().AddExpAsync(a, 5000);
         });
-        Assert.Equal(950, gained);
+        Assert.Equal(900, gained);
         Assert.Equal(5, Store.Get(group)!.Level);
     }
 
@@ -503,13 +468,14 @@ public sealed class AdventureGroupTests : IAsyncLifetime
         await Gm(alice, "!advguild exp 60");
         await Until(() => Store.Get(group)!.Level == 2, "level 2");
         Assert.Equal(0, (await Ope(alice, OpeType.OpeTakenLevelUpReward, new NormalOpeData { LevelReward = 2 })).Result);
-        Assert.Equal([1, 2], Session(alice).AdventureGroupRole!.TakenGroupRewardLevel.Order());
+        Assert.Equal([1, 2], Session(alice).Activities.AdventureGroupRole!.TakenGroupRewardLevel.Order());
 
         // The claim belongs to the role: in another group the same level is not paid twice.
         Assert.Equal(0, (await Ope(alice, OpeType.OpeLeave, new NormalOpeData { AdventureId = group })).Result);
-        _clock.Advance(1801);
+        _clock.Advance(TimeSpan.FromSeconds(1801));
         await GmCreate(alice, "Again");
         Assert.Equal(AdventureGroupService.ErrClaimed, (await Ope(alice, OpeType.OpeTakenLevelUpReward, new NormalOpeData { LevelReward = 1 })).Result);
+        Assert.DoesNotContain(await RealmOrigins(), o => o.Contains("dispatcher/34009") || o.Contains("advguild/member"));
     }
 
     [ClientDataFact]
@@ -565,7 +531,7 @@ public sealed class AdventureGroupTests : IAsyncLifetime
         await Until(() => Store.Get(group)!.Level == 2, "level 2");
         Assert.Equal(AdventureGroupService.ErrRallyCooldown, await Result(alice, AdventureGroupService.Convene,
             new AdventureGroupConveneReq(), body => AdventureGroupConveneRes.Parser.ParseFrom(body).Result));
-        _clock.Advance(11);
+        _clock.Advance(TimeSpan.FromSeconds(11));
         Assert.Equal(0, await Result(alice, AdventureGroupService.Convene,
             new AdventureGroupConveneReq(), body => AdventureGroupConveneRes.Parser.ParseFrom(body).Result));
         await Next(bob, AdventureGroupService.ConveneNotify, AdventureGroupConveneNtf.Parser, n => n.Token != notice.Token);
@@ -577,9 +543,42 @@ public sealed class AdventureGroupTests : IAsyncLifetime
             body => AdventureGroupConfirmConveneRes.Parser.ParseFrom(body).Result));
         await Next(bob, MsgId.SwitchSceneLine, SwitchSceneLineResp.Parser, r => r.SceneEntry == Prontera);
         // The rally count resets with the day.
-        _clock.Advance(24 * 3600);
+        _clock.Advance(TimeSpan.FromHours(24));
         Assert.Equal(0, await Result(alice, AdventureGroupService.Convene,
             new AdventureGroupConveneReq(), body => AdventureGroupConveneRes.Parser.ParseFrom(body).Result));
+        // The call reserves the group, the answer moves only the responder.
+        Assert.DoesNotContain(await RealmOrigins(), o => o.Contains("dispatcher/34017") || o.Contains("dispatcher/34019")
+            || o.Contains("advguild/convene"));
+    }
+
+    [ClientDataFact]
+    public async Task TheQueriesAndADisbandingStayOffTheRealm()
+    {
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        long a = Id(alice), b = Id(bob);
+        await alice.SendGameAsync(AdventureGroupService.Create,
+            new CreateAdventureGroupReq { Name = "Solo", CreateType = AdventureGroupCreateType.CreateTypeRecruit });
+        Assert.Equal(0, (await Next(alice, AdventureGroupService.Create, CreateAdventureGroupRes.Parser)).Result);
+        long group = (await Full(alice, n => n.Data?.Data?.Name == "Solo")).Data.Uuid;
+        Assert.Equal(0, (await Helper(bob, OpeType.OpeHelperApply, b, group)).Result);
+
+        await alice.SendGameAsync(AdventureGroupService.HelperApplicants, new PullHelperAdventureGroupApplyerReq { AdventureGroupId = group });
+        Assert.Equal(b, Assert.Single((await Next(alice, AdventureGroupService.HelperApplicants, PullHelperAdventureGroupApplyerRes.Parser)).Applyer).PlayerID);
+        await alice.SendGameAsync(AdventureGroupService.MemberData, new PullNormalAdventureGroupMemberReq());
+        Assert.Equal(a, Assert.Single((await Next(alice, AdventureGroupService.MemberData, PullNormalAdventureGroupMemberRes.Parser)).MemberData).PlayerID);
+        await alice.SendGameAsync(AdventureGroupService.Commemorate, new AdventureCommemorateReq());
+        await Next(alice, AdventureGroupService.Commemorate, AdventureCommemorateRes.Parser);
+        await bob.SendGameAsync(AdventureGroupService.Detail, new GetAdventureGroupDetailDataReq { LastAdventureGroupId = group });
+        var detail = await Next(bob, AdventureGroupService.Detail, GetAdventureGroupDetailDataRes.Parser);
+        Assert.True(detail.Data.IsApply);
+
+        // The owner dissolves the support post: the group and its applications are gone.
+        Assert.Equal(0, await Result(alice, AdventureGroupService.Delete, new DeleteAdventureGroupReq(),
+            body => DeleteAdventureGroupRes.Parser.ParseFrom(body).Result));
+        await Full(alice, n => n.Data == null);
+        Assert.Null(Store.Get(group));
+        Assert.DoesNotContain(await RealmOrigins(), o => o.Contains("dispatcher/340") || o.Contains("advguild/"));
     }
 
     private long OwnedSourceCount(string source, string kind)

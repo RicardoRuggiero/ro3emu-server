@@ -25,7 +25,7 @@ public sealed class EmojiTests : IAsyncLifetime
         _app = ServerHost.Create([], o =>
         {
             o.DataDir = _dataDir;
-            o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = httpPort;
             o.MicroGatePort = microPort;
             o.GameGatePort = gamePort;
@@ -38,15 +38,7 @@ public sealed class EmojiTests : IAsyncLifetime
     {
         await _app.StopAsync();
         await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
-    }
-
-    private static string RepoRoot()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Ro3Emu.slnx"))) dir = dir.Parent;
-        return dir?.FullName ?? throw new InvalidOperationException("repo root not found");
     }
 
     private async Task<BotClient> InWorld(string name)
@@ -134,6 +126,39 @@ public sealed class EmojiTests : IAsyncLifetime
         await State(bob, Id(alice), ObjectState.EObjectStateSmidle);
     }
 
+    /// <summary>#633: Ro3Emu:MeditationRecoveryPercent scales a meditating player's recovery tick; standing, or at the
+    /// default 100, the tick is the plain one.</summary>
+    [ClientDataFact]
+    public async Task MeditatingRecoversTheConfiguredShareOfATick()
+    {
+        await using var alice = await InWorld("Alice");
+        await Gm("alice", "!lvl 50");
+        await LoadedAsync("Alice");
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        var combat = _app.Services.GetRequiredService<CombatService>();
+        var options = _app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<ServerOptions>>().Value;
+        var s = await loop.InvokeAsync(() => Task.FromResult(_app.Services.GetRequiredService<SessionRegistry>().All()
+            .Single(x => x.Role?.Name == "Alice")));
+        Task<(long Hp, long Sp)> Tick() => loop.InvokeAsync(async () =>
+        {
+            s.CurrentHp = 1;
+            s.CurrentSp = 1;
+            await combat.RegenAsync(s);
+            return (s.CurrentHp!.Value - 1, s.CurrentSp!.Value - 1);
+        });
+
+        var standing = await Tick();
+        Assert.True(standing.Hp > 10 && standing.Sp > 10);
+        options.MeditationRecoveryPercent = 300;
+        Assert.Equal(standing, await Tick());
+        await PlayAsync(alice, Meditate);
+        var meditating = await Tick();
+        Assert.InRange(meditating.Hp, standing.Hp * 3 - 2, standing.Hp * 3);
+        Assert.InRange(meditating.Sp, standing.Sp * 3 - 2, standing.Sp * 3);
+        options.MeditationRecoveryPercent = 100;
+        Assert.Equal(standing, await Tick());
+    }
+
     [ClientDataFact]
     public async Task WalkingEndsAPlayingEmoteButNotAPreparedOne()
     {
@@ -188,6 +213,40 @@ public sealed class EmojiTests : IAsyncLifetime
         Assert.Empty(DBEmojiPlayInfo.Parser.ParseFrom(saved).EmojiCollections);
     }
 
+    /// <summary>
+    /// #bug-reports "Nine-Tone Mantra": its emotes unlock on owning the look (condition [1104, 40050030], "Unlocked by
+    /// obtaining Appearance"), so they play unworn as on the client. The idle tab lists the player's sex only: Alice
+    /// (sex 1) sets 40605, not the sex-2 40606. 0 clears the idle action for the owner and the viewers.
+    /// </summary>
+    [ClientDataFact]
+    public async Task NineToneEmotesNeedTheOwnedLookAndTheIdleOneFollowsTheSexAndClears()
+    {
+        await using var alice = await InWorld("Alice");
+        await LoadedAsync("Alice");
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        var registry = _app.Services.GetRequiredService<SessionRegistry>();
+        var emoji = _app.Services.GetRequiredService<EmojiService>();
+        await loop.InvokeAsync(async () =>
+        {
+            var s = registry.All().Single(x => x.Role?.Name == "Alice");
+            s.Profile.Wardrobe!.AllLightUpAppearances[40050030] = new DBAppearanceInfo { AppearanceId = 40050030 };
+            await emoji.LoginAsync(s);
+        });
+        Assert.Equal(10005, (await PlayAsync(alice, 10005)).BehaviorStateMachine.Param.EmojiPlay.EmojiId); // Moon Dance, unworn
+
+        await alice.SendGameAsync(EmojiService.SetIdle, new SetIdleEmojiReq { EmojiId = 40606 });
+        Assert.Equal(3601, (await Next(alice, EmojiService.SetIdle, SetIdleEmojiRsp.Parser)).Result);
+        await alice.SendGameAsync(EmojiService.SetIdle, new SetIdleEmojiReq { EmojiId = 40605 });
+        Assert.Equal(0, (await Next(alice, EmojiService.SetIdle, SetIdleEmojiRsp.Parser)).Result);
+        await Next(alice, 31048, AOIAttrChange.Parser, a => a.EntityUuid == Id(alice) && a.IdleInfo?.EmojiId == 40605);
+
+        await alice.SendGameAsync(EmojiService.SetIdle, new SetIdleEmojiReq { EmojiId = 0 });
+        Assert.Equal(0, (await Next(alice, EmojiService.SetIdle, SetIdleEmojiRsp.Parser, r => r.EmojiId == 0)).Result);
+        await Next(alice, 31048, AOIAttrChange.Parser, a => a.EntityUuid == Id(alice) && a.IdleInfo is { EmojiId: 0 });
+        var saved = _app.Services.GetRequiredService<Ro3Emu.Server.Accounts.RoleStore>().LoadEmojiPlay((long)Id(alice));
+        Assert.Equal(0, DBEmojiPlayInfo.Parser.ParseFrom(saved ?? []).IdleEmojiID);
+    }
+
     [ClientDataFact]
     public async Task ADuoEmoteNeedsBothPartnersReadyAndEndsForBoth()
     {
@@ -201,7 +260,7 @@ public sealed class EmojiTests : IAsyncLifetime
         await loop.InvokeAsync(async () =>
         {
             var s = registry.All().Single(x => x.Role?.Name == "Alice");
-            s.Wardrobe!.AllLightUpAppearances[40050030] = new DBAppearanceInfo { AppearanceId = 40050030 };
+            s.Profile.Wardrobe!.AllLightUpAppearances[40050030] = new DBAppearanceInfo { AppearanceId = 40050030 };
             await emoji.LoginAsync(s);
         });
         await alice.SendGameAsync(EmojiService.Invite, new EmojiInviteReq { Uuids = { Id(bob) }, EmojiId = Duo });
@@ -233,7 +292,7 @@ public sealed class EmojiTests : IAsyncLifetime
         // Only Alice ready: nothing plays. Bob ready too: both play with the same start time.
         await alice.SendGameAsync(EmojiService.StartPlay, new EmojiStartPlayReq { EmojiId = Duo });
         await Next(alice, EmojiService.StartPlay, EmojiStartPlayRsp.Parser);
-        Assert.False(await loop.InvokeAsync(() => Task.FromResult(registry.All().Single(x => x.Role?.Name == "Alice").Emote!.State
+        Assert.False(await loop.InvokeAsync(() => Task.FromResult(registry.All().Single(x => x.Role?.Name == "Alice").Social.Emote!.State
             == ObjectState.EObjectStateSmemojiPlay)));
         await bob.SendGameAsync(EmojiService.StartPlay, new EmojiStartPlayReq { EmojiId = Duo });
         var a = await State(alice, Id(alice), ObjectState.EObjectStateSmemojiPlay);
@@ -244,6 +303,10 @@ public sealed class EmojiTests : IAsyncLifetime
         await bob.SendGameAsync(EmojiService.StopPlay, new EmojiStopPlayReq());
         await State(alice, Id(alice), ObjectState.EObjectStateSmidle);
         await State(alice, Id(bob), ObjectState.EObjectStateSmidle);
+        // Accepting and starting hold only the sender's role, not the realm.
+        var report = System.Text.Json.JsonSerializer.SerializeToNode(
+            await loop.InvokeAsync(() => Task.FromResult(loop.Owners!.Snapshot())))!;
+        Assert.DoesNotContain(report["realmByOrigin"]!.AsObject(), o => o.Key.Contains("dispatcher/82602") || o.Key.Contains("dispatcher/82605"));
     }
 
     [ClientDataFact]
@@ -257,7 +320,7 @@ public sealed class EmojiTests : IAsyncLifetime
         await loop.InvokeAsync(async () =>
         {
             var s = registry.All().Single(x => x.Role?.Name == "Alice");
-            s.Wardrobe!.AllLightUpAppearances[40050030] = new DBAppearanceInfo { AppearanceId = 40050030 };
+            s.Profile.Wardrobe!.AllLightUpAppearances[40050030] = new DBAppearanceInfo { AppearanceId = 40050030 };
             await _app.Services.GetRequiredService<EmojiService>().LoginAsync(s);
         });
         await alice.SendGameAsync(EmojiService.Invite, new EmojiInviteReq { Uuids = { Id(bob) }, EmojiId = Duo });
@@ -271,6 +334,32 @@ public sealed class EmojiTests : IAsyncLifetime
         // The invite is gone: a late accept finds nothing.
         await bob.SendGameAsync(EmojiService.Accept, new EmojiInviteAcceptReq { OwnerId = (long)Id(alice), EmojiId = Duo });
         Assert.Equal(3608, (await Next(bob, EmojiService.Accept, EmojiInviteAcceptRsp.Parser)).Result);
+    }
+
+    [ClientDataFact]
+    public async Task AnInviteeWhoLogsOutTellsTheInviter()
+    {
+        await using var alice = await InWorld("Alice");
+        var bob = await InWorld("Bob");
+        await LoadedAsync("Bob");
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        var registry = _app.Services.GetRequiredService<SessionRegistry>();
+        await loop.InvokeAsync(async () =>
+        {
+            var s = registry.All().Single(x => x.Role?.Name == "Alice");
+            s.Profile.Wardrobe!.AllLightUpAppearances[40050030] = new DBAppearanceInfo { AppearanceId = 40050030 };
+            await _app.Services.GetRequiredService<EmojiService>().LoginAsync(s);
+        });
+        ulong bobId = Id(bob);
+        await alice.SendGameAsync(EmojiService.Invite, new EmojiInviteReq { Uuids = { bobId }, EmojiId = Duo });
+        Assert.Equal(0, (await Next(alice, EmojiService.Invite, EmojiInviteRsp.Parser)).Result);
+        await Next(bob, EmojiService.InviteNtf, EmojiInviteNtf.Parser);
+        // Bob's leave step cancels the invite: Alice learns he is unavailable (3605).
+        await bob.DisposeAsync();
+        var response = await Next(alice, EmojiService.InviteResponseNtf, EmojiInviteResponseNtf.Parser);
+        Assert.False(response.IsAccept);
+        Assert.Equal((long)bobId, response.InviteeId);
+        Assert.Equal(3605, response.ErrorCode);
     }
 
     [ClientDataFact]

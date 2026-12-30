@@ -242,9 +242,10 @@ public sealed partial class DungeonTests
         var (_, companions) = await EddgaStep(alice);
         var s = Session(alice);
         var wule = companions.Single(c => c.NpcId == Wule);
-        // An Eddga that cannot move, 12 m from Wule, whose 2 m swing cannot reach him.
+        // An Eddga that cannot move, 12 m from Wule, whose 2 m swing cannot reach him. Its HP shows the return's end
+        // (Eddga's own AI lists no full-heal buff, MonsterService.ResetHealBuff).
         var probe = await SpawnBeside(s, Service<MonsterService>().Template(Eddga)! with
-        { SpeedCm = 0, AttackRange = 2, LeashDistance = 1000, RoamDistance = 0 }, wule.HomeX + 12, wule.Y, wule.HomeZ);
+        { SpeedCm = 0, AttackRange = 2, LeashDistance = 1000, RoamDistance = 0, HealsOnReturn = true }, wule.HomeX + 12, wule.Y, wule.HomeZ);
         // It lost its player (hurt, on its way home, as Disengage leaves it) and Wule's hit draws it.
         await OnLoop(() =>
         {
@@ -257,6 +258,28 @@ public sealed partial class DungeonTests
         await Until(() => probe.Hp == probe.Template.MaxHp && !probe.Returning, "the immobile monster finishes its return home");
         Assert.DoesNotContain(alice.Inbox.Snapshot().Where(e => e.IsGame(CombatService.UseInSkill))
             .Select(e => UseInSkillInfo.Parser.ParseFrom(e.Body)), u => u.SrcID == probe.Uid);
+    }
+
+    [ClientDataFact]
+    public async Task AMonsterAnsweringACompanionThatLeavesAliveGoesHome()
+    {
+        await using var alice = await InWorld("Alice");
+        var (_, companions) = await EddgaStep(alice);
+        var s = Session(alice);
+        var wule = companions.Single(c => c.NpcId == Wule);
+        var probe = await SpawnBeside(s, Service<MonsterService>().Template(Eddga)! with
+        { Aggressive = false, LeashDistance = 1000, RoamDistance = 0, HealsOnReturn = true }, wule.X, wule.Y, wule.Z);
+        await OnLoop(() =>
+        {
+            probe.Hp = probe.Template.MaxHp / 2;
+            Service<MonsterService>().Engage(probe, wule);
+            return Task.CompletedTask;
+        });
+        await Next(alice, CombatService.SkillHit, SkillHitInfo.Parser, h => h.SrcID == probe.Uid && h.Dsts.Any(d => d.DstID == wule.Uid));
+        // Wule leaves alive (a step change takes the pair away): the monster lets him go at its next tick, as when he
+        // dies, and its return home completes (HP restored).
+        await OnLoop(() => Service<World>().RemoveUnitAsync(wule));
+        await Until(() => probe.Hp == probe.Template.MaxHp && !probe.Returning, "the monster goes home without its companion");
     }
 
     private Task<MonsterUnit> SpawnBeside(GameSession s, MonsterTemplate template, float x, float y, float z) =>

@@ -37,7 +37,7 @@ public sealed partial class SurvivorBattleTests
         Assert.Equal(ErrorCodes.Parameter, (await Next(alice, EmojiService.DungeonEmojiInstall, DungeonEmojiInstallResp.Parser)).Result);
         await OnLoop(() =>
         {
-            Assert.Equal([1002, 1001, 0, 0, 0, 0], Session(alice).EmojiInfo!.DungeonEmojiInstalls[0].EmojiIds);
+            Assert.Equal([1002, 1001, 0, 0, 0, 0], Session(alice).Social.EmojiInfo!.DungeonEmojiInstalls[0].EmojiIds);
             return Task.CompletedTask;
         });
         await alice.SendGameAsync(TimedBattleService.EmojiPlay, new DungeonModuleEmojiPlayReq { EmojiId = 1003 });
@@ -212,12 +212,8 @@ public sealed partial class SurvivorBattleTests
         });
         // Her view follows Bob, so his surroundings stay in her area of interest.
         await Tick(watch.AutoWatchTime + 2);
-        await OnLoop(() =>
-        {
-            var a = Session(alice);
-            Assert.True(Math.Abs(a.Position.X - 520) < 1 && Math.Abs(a.Position.Z - 520) < 1, $"view at {a.Position}");
-            return Task.CompletedTask;
-        });
+        // The follow runs on her loop after the tick's hop.
+        await UntilOnLoopAsync(() => Math.Abs(Session(alice).Position.X - 520) < 1 && Math.Abs(Session(alice).Position.Z - 520) < 1);
 
         // Bob's team wins: the weekly "top 5" target counts the match, and the match's look leaves with the room.
         var settled = new TaskCompletionSource();

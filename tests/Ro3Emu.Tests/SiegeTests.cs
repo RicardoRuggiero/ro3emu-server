@@ -18,13 +18,16 @@ public sealed partial class SiegeTests : IAsyncLifetime
 {
     private readonly string _dataDir = Path.Combine(Path.GetTempPath(), "ro3emu-siege-" + Guid.NewGuid().ToString("N"));
     private static readonly TimeSpan Wait = TimeSpan.FromSeconds(12);
+    private int _mapLoops;
     private static readonly TimeZoneInfo Zone = TimeZoneInfo.FindSystemTimeZoneById("Central European Standard Time");
     private sealed class Clock(long start) : TimeProvider
     {
-        private long _seconds = start;
-        public override DateTimeOffset GetUtcNow() => DateTimeOffset.FromUnixTimeSeconds(Interlocked.Read(ref _seconds));
+        private long _ms = start * 1000;
+        public long NowMs => Interlocked.Read(ref _ms);
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.FromUnixTimeMilliseconds(Interlocked.Read(ref _ms));
         public override TimeZoneInfo LocalTimeZone => Zone;
-        public void Set(long value) => Interlocked.Exchange(ref _seconds, value);
+        public void Set(long value) => Interlocked.Exchange(ref _ms, value * 1000);
+        public void AdvanceMs(long ms) => Interlocked.Add(ref _ms, ms);
     }
     // The exported siege occurrence (DailyActivityConfig 115) in the week of 12 Oct 2026, and the following one.
     private readonly ScheduleRows.Window _siege, _nextSiege;
@@ -59,23 +62,16 @@ public sealed partial class SiegeTests : IAsyncLifetime
         var (web, micro, game) = TestPorts.FreePorts();
         _app = ServerHost.Create([], o =>
         {
-            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = web; o.MicroGatePort = micro; o.GameGatePort = game; o.PlayBook = 101; o.SeasonStart = "2026-05-19";
-            o.GmAccounts = ["siegegm"];
+            o.GmAccounts = ["siegegm"]; o.Loops.MapLoops = _mapLoops;
         }, _clock);
         SureHitRolls.Install(_app); // lethal hits are prepared; a FLEE miss would only be noise
         await _app.StartAsync(); _http = $"http://127.0.0.1:{web}";
     }
     public async Task DisposeAsync()
     {
-        await _app.StopAsync(); await _app.DisposeAsync(); Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-        try { Directory.Delete(_dataDir, true); } catch (IOException) { }
-    }
-    private static string RepoRoot()
-    {
-        for (var p = new DirectoryInfo(AppContext.BaseDirectory); p != null; p = p.Parent)
-            if (File.Exists(Path.Combine(p.FullName, "Ro3Emu.slnx"))) return p.FullName;
-        throw new DirectoryNotFoundException();
+        await _app.StopAsync(); await _app.DisposeAsync(); try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
     private async Task<BotClient> Bot(string name, bool create = true)
     {
@@ -166,6 +162,123 @@ public sealed partial class SiegeTests : IAsyncLifetime
         Assert.Equal(gd, panel.SiegeBaseInfo.BattleInfos[1001].DefenseGuildInfo.Guid);
         await Enter(gm, 1); await Enter(defense, 2);
         Assert.True(Service<TerritoryWarsService>().Hostile(Session(gm), Session(defense)));
+    }
+
+    [ClientDataFact]
+    public async Task TheCastleOfAnEnteredSiegeIsBuiltOnTheLoopOfTheSiegesMap()
+    {
+        _mapLoops = 2;
+        await _app.StopAsync(); await _app.DisposeAsync(); await StartAsync();
+        var shards = Service<LoopShards>();
+        await using var gm = await Bot("SiegeGm");
+        await using var defense = await Bot("SiegeLoopDef");
+        long ga = await Guild(gm, "SgLoopA"), gd = await Guild(defense, "SgLoopD");
+        await gm.JoinChatAsync("4_1");
+        _clock.Set(_siege.Start + 25);
+        await gm.SendChatAsync("4_1", 2, $"!siege seed 1001 {ga} {gd}", channelIndex: 4);
+        await Next(gm, GmCommands.BroadcastNotify, BroadCastNotify.Parser);
+        await OnLoop(() => { shards.Reset(); return Task.CompletedTask; });
+        // The entry request runs on the loop of the town the player leaves; the crystal, the castle objects and their
+        // born buffs belong to the siege room's map.
+        await Enter(gm, 1); await Enter(defense, 2);
+
+        var origins = JsonSerializer.SerializeToElement(shards.Snapshot()).GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        // The realm passes the entry runs (siege publication, GuildTech sync) still fan out from the entrant's loop.
+        Assert.DoesNotContain(origins, o => o.StartsWith("unit-slot M->M territory/siege entry", StringComparison.Ordinal)
+            || o.StartsWith("world M->M territory/siege entry", StringComparison.Ordinal));
+        // The siege room's loaded hooks (participant loaded flag) hold the territories' keys on the world's loop.
+        Assert.DoesNotContain(origins, o => o.StartsWith("reserve-world M->W", StringComparison.Ordinal)
+            && (o.Contains("owned continuation", StringComparison.Ordinal) || o.Contains("scene loaded", StringComparison.Ordinal)));
+        Assert.NotNull(Session(gm).Instances.SiegeBattle?.Crystal);
+    }
+
+    /// <summary>
+    /// The siege's settlement is the world's pass (stage E1.5); what it shows each player (the result, the role's
+    /// siege data) reaches the player on the player's loop.
+    /// </summary>
+    [ClientDataFact]
+    public async Task TheSiegeSettlementReachesItsPlayersOnTheirLoops()
+    {
+        _mapLoops = 2;
+        await _app.StopAsync(); await _app.DisposeAsync(); await StartAsync();
+        var shards = Service<LoopShards>();
+        await using var gm = await Bot("SiegeGm");
+        await using var defense = await Bot("SiegeEndDef");
+        long ga = await Guild(gm, "SgEndA"), gd = await Guild(defense, "SgEndD");
+        await gm.JoinChatAsync("4_1");
+        _clock.Set(_siege.Start + 25);
+        await gm.SendChatAsync("4_1", 2, $"!siege seed 1001 {ga} {gd}", channelIndex: 4);
+        await Next(gm, GmCommands.BroadcastNotify, BroadCastNotify.Parser);
+        await Enter(gm, 1); await Enter(defense, 2);
+        await OnLoop(() =>
+        {
+            Assert.NotEqual(LoopShards.World, shards.ShardOf(Session(gm)));
+            shards.Reset();
+            return Task.CompletedTask;
+        });
+
+        // The hour ends with the crystal standing: the defender holds, and the world's pass settles the siege.
+        var run = Session(gm).Instances.SiegeBattle!;
+        _clock.Set(_siege.End);
+        await OnLoop(Service<TerritoryWarsService>().ReconcileAsync);
+        Assert.True(run.State.Settled);
+        Assert.Equal(gd, run.State.Winner);
+        await Next(gm, TerritoryWarsService.SiegeResultNotify, SiegeDungeonResultNtf.Parser);
+        await Next(defense, 5020, DBRoleSiegeDataIncrement.Parser);
+
+        var origins = JsonSerializer.SerializeToElement(shards.Snapshot(400)).GetProperty("byOrigin").EnumerateObject()
+            .Select(o => $"{o.Name}={o.Value}").ToList();
+        Assert.DoesNotContain(origins, o => o.StartsWith("sync W->M", StringComparison.Ordinal)); // the role's siege data (5020)
+        Assert.DoesNotContain(origins, o => o.StartsWith("send W->M", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The siege's clock is the world's pass, its castle the room's (stage E1.5): past Prepare the gate loses its
+    /// protection, the castle and the siege units stand and act, all on the room's loop.
+    /// </summary>
+    [ClientDataFact]
+    public async Task TheSiegeClockWorksTheCastleOnTheRoomsLoop()
+    {
+        _mapLoops = 2;
+        await _app.StopAsync(); await _app.DisposeAsync(); await StartAsync();
+        var shards = Service<LoopShards>();
+        await using var gm = await Bot("SiegeGm");
+        await using var defense = await Bot("SiegeClkDef");
+        long ga = await Guild(gm, "SgClkA"), gd = await Guild(defense, "SgClkD");
+        await gm.JoinChatAsync("4_1");
+        _clock.Set(_siege.Start + 25);
+        await gm.SendChatAsync("4_1", 2, $"!siege seed 1001 {ga} {gd}", channelIndex: 4);
+        await Next(gm, GmCommands.BroadcastNotify, BroadCastNotify.Parser);
+        await Enter(gm, 1); await Enter(defense, 2);
+        var run = Session(gm).Instances.SiegeBattle!;
+        await OnLoop(() =>
+        {
+            Assert.NotEqual(LoopShards.World, shards.ShardOf(run.Room.WorldScene));
+            shards.Reset();
+            return Task.CompletedTask;
+        });
+
+        int prepare = run.State.Stage;
+        _clock.Set(_siege.Start + 900); // past Prepare: the gate's rules and the units' clock
+        for (int i = 0; i < 3; i++) await OnLoop(Service<TerritoryWarsService>().ReconcileAsync);
+        Assert.False(run.State.Settled);
+        Assert.True(run.State.Stage > prepare, "the castle's clock moved the stage on");
+
+        var origins = JsonSerializer.SerializeToElement(await Service<GameLoop>().InvokeAsync(() => Task.FromResult(shards.Snapshot(400))))
+            .GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}").ToList();
+        Assert.DoesNotContain(origins, o => o.Contains("territory", StringComparison.Ordinal));
+
+        // Settled, and past its presentation grace: each member leaves the castle on the member's own loop.
+        _clock.Set(_siege.End);
+        await OnLoop(Service<TerritoryWarsService>().ReconcileAsync);
+        Assert.True(run.State.Settled);
+        await OnLoop(() => { shards.Reset(); return Task.CompletedTask; });
+        _clock.Set(_siege.End + 31);
+        await OnLoop(Service<TerritoryWarsService>().ReconcileAsync);
+        await Until(() => Session(gm).Instances.SiegeBattle == null && Session(defense).Instances.SiegeBattle == null);
+        var leaving = JsonSerializer.SerializeToElement(await Service<GameLoop>().InvokeAsync(() => Task.FromResult(shards.Snapshot(400))))
+            .GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}").ToList();
+        Assert.DoesNotContain(leaving, o => o.Contains("W->M territory", StringComparison.Ordinal));
     }
 
     [ClientDataFact]
@@ -305,7 +418,7 @@ public sealed partial class SiegeTests : IAsyncLifetime
                     }
                 });
             Assert.Equal(gd, Service<TerritoryWarsService>().OwnerOf(1));
-            var run = Session(attack).SiegeBattle!;
+            var run = Session(attack).Instances.SiegeBattle!;
             await OnLoop(() => Service<SceneService>().TeleportInMapAsync(Session(defense),
                 Service<Ro3Emu.Server.Maps.WorldData>().Map(2230101)!.Points[44]));
             await defense.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1000001, TargetId = run.Crystal!.Uid });
@@ -314,15 +427,15 @@ public sealed partial class SiegeTests : IAsyncLifetime
             await defense.SendGameAsync(GuildService.Leave, new GuildMemberLeaveReq());
             Assert.Equal(0, (await Next(defense, GuildService.Leave, GuildMemberLeaveResp.Parser)).Result);
             await OnLoop(Service<TerritoryWarsService>().ReconcileAsync);
-            Assert.Null(Session(defense).SiegeBattle);
-            Assert.Equal(0, Session(defense).EventFaction);
+            Assert.Null(Session(defense).Instances.SiegeBattle);
+            Assert.Equal(0, Session(defense).Instances.EventFaction);
             Assert.False(Service<TerritoryWarsService>().Hostile(Session(attack), Session(defense)));
             // Guild departure sends a real return handoff; finish it before advancing the load deadline clock.
             var returned = await Next(defense, MsgId.SwitchSceneLine, SwitchSceneLineResp.Parser);
             await defense.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = returned.SceneEntry });
             Assert.Equal(0, (await Next(defense, MsgId.SceneLoaded, SceneLoadedResp.Parser)).Result);
             await Next(defense, MsgId.EntitySelf, EntitySelf.Parser);
-            // CombatService's action tail uses MonsterService.NowMs (real time), not this test's window clock.
+            // CombatService's action tail uses DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() (real time), not this test's window clock.
             await Task.Delay(1200);
             // The crystal falls in the Crystal stage: after Prepare, the gate and the inner city's three guardians.
             _clock.Set(_siege.Start + 301);
@@ -371,10 +484,11 @@ public sealed partial class SiegeTests : IAsyncLifetime
                 cancelled.TrySetResult((cast, target.Dead));
                 return Task.CompletedTask;
             };
+            IDisposable? captureSub = null, cancelSub = null;
             await OnLoop(() =>
             {
-                combat.BeforeLethalPublication.Insert(0, captureLethalCast);
-                combat.Killed.Insert(0, cancelAfterLethal);
+                captureSub = combat.BeforeLethalPublication.Subscribe(captureLethalCast, order: -1000);
+                cancelSub = combat.Killed.Subscribe(cancelAfterLethal, order: -1000);
                 return Task.CompletedTask;
             });
             SiegeDungeonResultNtf result;
@@ -388,12 +502,8 @@ public sealed partial class SiegeTests : IAsyncLifetime
             }
             finally
             {
-                await OnLoop(() =>
-            {
-                combat.Killed.Remove(cancelAfterLethal);
-                combat.BeforeLethalPublication.Remove(captureLethalCast);
-                return Task.CompletedTask;
-            });
+                cancelSub?.Dispose();
+                captureSub?.Dispose();
             }
             var (cancelledCast, crystalWasDead) = await cancelled.Task.WaitAsync(Wait);
             Assert.NotNull(cancelledCast);
@@ -419,21 +529,20 @@ public sealed partial class SiegeTests : IAsyncLifetime
                 .RoleStatistics[Session(attack).Role!.Id];
             Assert.Equal(notifiedStats.ExtraData[1021007].LongValue, storedStats.ExtraData[1021007].LongValue);
             var box = JsonSerializer.Deserialize<MailService.Mailbox>(Service<RoleStore>().LoadMailbox(defenseRole)!)!;
-            var loserMail = Assert.Single(box.Letters, m => m.DeliveryKey.StartsWith("siege:"));
+            var loserMail = Assert.Single(box.Letters, m => m.DeliveryKey.StartsWith("siege:", StringComparison.Ordinal));
             Assert.Equal(10501, loserMail.TemplateId);
             Assert.Equal(new[] { new MailService.Attachment(1250709, 10), new MailService.Attachment(1, 5000) }, loserMail.Attachments);
             var winnerBox = JsonSerializer.Deserialize<MailService.Mailbox>(Service<RoleStore>().LoadMailbox(Session(attack).Role!.Id)!)!;
-            var winnerMail = Assert.Single(winnerBox.Letters, m => m.DeliveryKey.StartsWith("siege:"));
+            var winnerMail = Assert.Single(winnerBox.Letters, m => m.DeliveryKey.StartsWith("siege:", StringComparison.Ordinal));
             Assert.Equal(10500, winnerMail.TemplateId);
             Assert.Equal(new[] { new MailService.Attachment(1250709, 20), new MailService.Attachment(1, 10000) }, winnerMail.Attachments);
             await OnLoop(() => Task.CompletedTask); // settlement fanout has finished before inspecting the departed client.
             Assert.DoesNotContain(defense.Inbox.Snapshot(), e => e.IsGame(TerritoryWarsService.SiegeResultNotify));
             await OnLoop(Service<TerritoryWarsService>().ReconcileAsync);
             var after = JsonSerializer.Deserialize<MailService.Mailbox>(Service<RoleStore>().LoadMailbox(defenseRole)!)!;
-            Assert.Single(after.Letters, m => m.DeliveryKey.StartsWith("siege:"));
+            Assert.Single(after.Letters, m => m.DeliveryKey.StartsWith("siege:", StringComparison.Ordinal));
         }
-        await _app.StopAsync(); await _app.DisposeAsync(); Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-        await StartAsync();
+        await _app.StopAsync(); await _app.DisposeAsync(); await StartAsync();
         await using var returning = await Bot("SiegeDefender", create: false);
         Assert.Equal(winningGuild, Service<TerritoryWarsService>().OwnerOf(1));
         var fullSiege = await Next(returning, 5020, DBRoleSiegeDataIncrement.Parser, d => d.SyncAllMark);
@@ -443,7 +552,7 @@ public sealed partial class SiegeTests : IAsyncLifetime
         Assert.Equal(winningGuild, Assert.Single(persisted.Infos).GuildInfo.Guid);
         await OnLoop(Service<TerritoryWarsService>().ReconcileAsync);
         var mailbox = JsonSerializer.Deserialize<MailService.Mailbox>(Service<RoleStore>().LoadMailbox(defenseRole)!)!;
-        Assert.Single(mailbox.Letters, m => m.DeliveryKey.StartsWith("siege:"));
+        Assert.Single(mailbox.Letters, m => m.DeliveryKey.StartsWith("siege:", StringComparison.Ordinal));
     }
 
     private async Task Enter(BotClient bot, int expectedCamp)

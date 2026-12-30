@@ -20,7 +20,8 @@ public sealed class PronteraDefenseInvaderTests : IAsyncLifetime
     private const long Prontera = 10100;
     private const long MaxDefense = 100000;
     /// <summary>sc_prontera_001 born point 9, the heart the invaders walk to.</summary>
-    private const float HeartX = 156.0406f, HeartZ = 181.9116f;
+    // Scene group 832 on the central plaza (#499: the born point beside the resurrection point was the heart).
+    private const float HeartX = 156.4f, HeartZ = 203f;
     private static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
     private readonly string _dataDir = Path.Combine(Path.GetTempPath(), "ro3emu-defense-" + Guid.NewGuid().ToString("N"));
     private readonly TestClock _clock = new();
@@ -37,6 +38,8 @@ public sealed class PronteraDefenseInvaderTests : IAsyncLifetime
     private T Service<T>() where T : notnull => _app.Services.GetRequiredService<T>();
     private Task<T> OnLoop<T>(Func<T> read) => Service<GameLoop>().InvokeAsync(() => Task.FromResult(read()));
 
+    private int _mapLoops;
+
     public async Task InitializeAsync()
     {
         var (httpPort, microPort, gamePort) = TestPorts.FreePorts();
@@ -45,6 +48,7 @@ public sealed class PronteraDefenseInvaderTests : IAsyncLifetime
             o.DataDir = _dataDir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = httpPort; o.MicroGatePort = microPort; o.GameGatePort = gamePort;
             o.PlayBook = 101; o.SeasonStart = "2026-10-05";
+            o.Loops.MapLoops = _mapLoops;
         }, _clock);
         await _app.StartAsync();
         _http = $"http://127.0.0.1:{httpPort}";
@@ -53,7 +57,6 @@ public sealed class PronteraDefenseInvaderTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         await _app.StopAsync(); await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -91,7 +94,10 @@ public sealed class PronteraDefenseInvaderTests : IAsyncLifetime
                 var march = m.March!;
                 Assert.True(MonsterService.Distance(m.X, m.Z, march.GoalX, march.GoalZ) <= march.ArriveRadius + 0.3f,
                     $"{m.Uid} stopped at {m.X:0.0},{m.Z:0.0}, goal {march.GoalX:0.0},{march.GoalZ:0.0}");
-                Assert.True(ToHeart(m) <= PronteraDefenseService.HeartSpread + PronteraDefenseService.HeartRadius + 1.5f);
+                // The group stands on the plaza's unwalkable centre; Standable takes the nearest cell a unit can stand on (~6 m).
+                Assert.True(ToHeart(m) <= PronteraDefenseService.HeartSpread + PronteraDefenseService.HeartRadius + 8f, $"{m.Uid} holds {m.X:0.0},{m.Z:0.0}, goal {march.GoalX:0.0},{march.GoalZ:0.0}");
+                // Held well outside a 5 m view of the resurrection point (10, at 156.43,180.94), so a revive is not killed again.
+                Assert.True(MonsterService.Distance(m.X, m.Z, 156.43f, 180.94f) > 12f, $"{m.Uid} holds {m.X:0.0},{m.Z:0.0}");
                 Assert.Equal(0, march.Failures);
             }
             return true;
@@ -147,11 +153,11 @@ public sealed class PronteraDefenseInvaderTests : IAsyncLifetime
         {
             var session = Session(bot);
             await Service<MonsterService>().KillAsync(victim);
-            foreach (var killed in Service<CombatService>().Killed) await killed(session, victim);
+            await Service<CombatService>().Killed.InvokeAsync(session, victim);
         });
         await UntilAsync(async () => await Defense() == MaxDefense - loss, "the kill's restore");
         await OnLoop(() => { Assert.DoesNotContain(victim, Invaders()); return true; });
-        Assert.Equal(1, await OnLoop(() => Session(bot).Defense!.ContributionPoint));
+        Assert.Equal(1, await OnLoop(() => Session(bot).Instances.Defense!.ContributionPoint));
 
         // 180 s in: point 21's second wave (four Thief Bugs; its rift 90 has no monster template) and point 22's
         // second wave (two Thief Bugs, one Angeling) join.
@@ -161,12 +167,91 @@ public sealed class PronteraDefenseInvaderTests : IAsyncLifetime
         Assert.DoesNotContain(await OnLoop(() => Invaders().ToArray()), m => m.Template.NpcId == 21001068);
     }
 
+    [ClientDataFact]
+    public async Task AnInvaderLeavesAPlayerWhoJustRevivedOnItsWay()
+    {
+        await using var bot = await InWorld("Revived");
+        await Gm(bot, "!lvl 99");
+        await WarpAsync(bot, Prontera);
+        await OpenRoundAsync(bot, 30);
+        var invader = await Until(() => Invaders().FirstOrDefault(m => m.Moving && ToHeart(m) > 40), "a marching invader");
+        var session = await OnLoop(() => Session(bot));
+        // #499: the South Gate waves march past the resurrection point; a player who has just revived is not taken on sight.
+        await Service<GameLoop>().InvokeAsync(() => Service<CombatService>().RefreshRevivedAsync(session));
+        var (x, z) = await OnLoop(() =>
+        {
+            var (tx, tz) = invader.March!.Route.Count > 0 ? (invader.March.Route[0].X, invader.March.Route[0].Z) : (invader.ToX, invader.ToZ);
+            float dx = tx - invader.X, dz = tz - invader.Z, len = MathF.Max(0.1f, MathF.Sqrt(dx * dx + dz * dz)), ahead = MathF.Min(3f, len);
+            return (invader.X + dx / len * ahead, invader.Z + dz / len * ahead);
+        });
+        await Gm(bot, string.Create(CultureInfo.InvariantCulture, $"!jump {x:0.00} {z:0.00}"));
+        await Task.Delay(2000);
+        Assert.False(await OnLoop(() => ReferenceEquals(invader.Target, session)));
+        Assert.True(await OnLoop(() => Service<PronteraDefenseService>().RecentlyRevived(session)));
+    }
+
     private IEnumerable<MonsterUnit> Invaders() => Service<PronteraDefenseService>().Invaders.Where(m => !m.Dead);
 
     private static float ToHeart(MonsterUnit m) => MonsterService.Distance(m.X, m.Z, HeartX, HeartZ);
 
     private Task<long> Defense() => OnLoop(() =>
         Service<PronteraDefenseService>().BuildGlobal().MapInfo[Prontera].DefensePoint);
+
+    /// <summary>
+    /// The round clock is the world's, a player's notices and round settlement the player's (stage E1.5): the minute's
+    /// erosion reaches each player on the player's loop, and when the round ends by the clock each player's settlement
+    /// reserves and pays the player's role there.
+    /// </summary>
+    [ClientDataFact]
+    public async Task ARoundChangeSettlesEachPlayerOnTheirLoop()
+    {
+        await _app.StopAsync(); await _app.DisposeAsync();
+        _mapLoops = 2;
+        await InitializeAsync();
+        await using var bot = await InWorld("Alice");
+        await OpenRoundAsync(bot, 30);
+        await Until(() => Invaders().Any() ? true : (bool?)null, "the first waves");
+        var defense = Service<PronteraDefenseService>();
+        var shards = Service<LoopShards>();
+        await OnLoop(() => { Assert.NotEqual(LoopShards.World, shards.ShardOf(Session(bot))); shards.Reset(); return true; });
+
+        // A minute of erosion: every player hears of it on the player's loop.
+        long loss = 80000 / PronteraDefenseService.ErosionDivisor;
+        _clock.AdvanceSeconds(60);
+        await UntilAsync(async () => await Defense() == MaxDefense - loss, "one minute of erosion");
+        AssertOwnLoops(await OnLoop(() => shards.Snapshot(400)));
+
+        // Alice earns round 1's contribution (a Thief Bug, as above).
+        var victim = await OnLoop(() => Invaders().First(m => m.Template.NpcId == 4400001));
+        await Service<GameLoop>().InvokeAsync(async () =>
+        {
+            await Service<MonsterService>().KillAsync(victim);
+            await Service<CombatService>().Killed.InvokeAsync(Session(bot), victim);
+        });
+        await UntilAsync(async () => await Defense() == MaxDefense, "the kill's restore");
+        await OnLoop(() => { shards.Reset(); return true; });
+
+        // Round 1 ends by the clock: the world's tick sees the change and settles Alice's round on her loop.
+        long now = _clock.GetUtcNow().ToUnixTimeSeconds();
+        int skipped = 0;
+        while (defense.ProjectionPhase(now + skipped).Round == 1 && skipped < 4 * 3600) skipped += 60;
+        Assert.NotEqual(1, defense.ProjectionPhase(now + skipped).Round);
+        _clock.AdvanceSeconds(skipped);
+        await Until(() => Session(bot).Instances.Defense!.SettledRounds.Contains(1) ? true : (bool?)null, "round 1 settled");
+        AssertOwnLoops(await OnLoop(() => shards.Snapshot(400)));
+    }
+
+    /// <summary>No touch of a player's slots, messages, role or rows from the world's tick, and nothing at all of the
+    /// defense's own (its waves are their lines' units).</summary>
+    private static void AssertOwnLoops(object snapshot)
+    {
+        string[] kinds = ["slot ", "send ", "reserve-role ", "reserve-world ", "db-role ", "lock "];
+        var json = System.Text.Json.JsonSerializer.SerializeToElement(snapshot);
+        Assert.Equal(2, json.GetProperty("mapLoops").GetInt32());
+        Assert.DoesNotContain(json.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}"),
+            o => o.Contains("defense/", StringComparison.Ordinal)
+                || o.Contains("runtime/Tick", StringComparison.Ordinal) && kinds.Any(k => o.StartsWith(k, StringComparison.Ordinal)));
+    }
 
     /// <summary>!defense round 1 opens round 1 now; the clock then moves <paramref name="seconds"/> into it.</summary>
     private async Task OpenRoundAsync(BotClient bot, int seconds)

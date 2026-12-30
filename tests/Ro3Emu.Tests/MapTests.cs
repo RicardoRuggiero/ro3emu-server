@@ -18,13 +18,14 @@ public sealed partial class MapTests : IAsyncLifetime
     private static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
     private WebApplication _app = null!;
     private string _http = "";
+    private int _mapLoops;
 
     private const long Prontera = 10100, SouthGate = 10111;
 
     public async Task InitializeAsync()
     {
         var (httpPort, microPort, gamePort) = TestPorts.FreePorts();
-        string gameData = Path.Combine(RepoRoot(), "data");
+        string gameData = Path.Combine(ClientData.RepoRoot, "data");
         _app = ServerHost.Create([], o =>
         {
             o.DataDir = _dataDir;
@@ -32,6 +33,7 @@ public sealed partial class MapTests : IAsyncLifetime
             o.HttpPort = httpPort;
             o.MicroGatePort = microPort;
             o.GameGatePort = gamePort;
+            o.Loops.MapLoops = _mapLoops;
         });
         await _app.StartAsync();
         _http = $"http://127.0.0.1:{httpPort}";
@@ -82,6 +84,25 @@ public sealed partial class MapTests : IAsyncLifetime
         return parser.ParseFrom(e.Body);
     }
 
+    /// <summary>The text of a GM reply: BroadcastNotify carries it in BroadCastNotify.Content, so the raw body starts
+    /// with the field's tag and length, not with the text.</summary>
+    private static string Notice(BotEvent e) => BroadCastNotify.Parser.ParseFrom(e.Body).Content;
+
+    /// <summary>The ticker spawns the MVPs within a second of start: asks !mvp where 1 until Angeling is alive on
+    /// Poring Island (10214), which answers "10214 x z" ("MVP 1 is not alive (...)" before that).</summary>
+    private async Task AwaitAngelingAsync(BotClient alice)
+    {
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            await Gm("alice", "!mvp where 1");
+            var reply = Notice(await alice.Inbox.WaitAsync(e => e.IsGame(GmCommands.BroadcastNotify)
+                && Notice(e) is var text && (text.StartsWith("MVP 1 ", StringComparison.Ordinal) || text.StartsWith("10214 ", StringComparison.Ordinal)), Wait));
+            if (reply.StartsWith("10214 ", StringComparison.Ordinal)) return;
+            await Task.Delay(200);
+        }
+        throw new TimeoutException("Angeling (MVP 1) did not spawn on 10214.");
+    }
+
     private async Task Gm(string account, string line)
     {
         using var http = new HttpClient();
@@ -124,6 +145,17 @@ public sealed partial class MapTests : IAsyncLifetime
         Assert.NotEmpty(kafras);
         Assert.All(kafras, k => Assert.InRange(k.Y - map.Nav!.WalkHeight(k.X, k.Z, k.Y)!.Value, -0.01f, 0.01f));
         Assert.Contains(kafras, k => MathF.Abs(k.X - 205) < 1 && MathF.Abs(k.Z - 331) < 1 && k.Y < -7f);
+    }
+
+    [ClientDataFact]
+    public void ASunkNpcStandsOnTheGround()
+    {
+        // #bug-reports "Payon - NPC in the ground": the Monster Ecology Research Scholar (100181) is at y 14.70 in the editor,
+        // 7 m under Payon's only walkable layer (21.69), so it showed inside the hill and could not be talked to.
+        var map = _app.Services.GetRequiredService<WorldData>().Map(10200)!;
+        var scholar = map.Npcs.Single(n => n.NpcId == 100181);
+        Assert.InRange(scholar.Y - map.Nav!.WalkHeight(scholar.X, scholar.Z, scholar.Y)!.Value, -0.01f, 0.01f);
+        Assert.True(scholar.Y > 21f);
     }
 
     [ClientDataFact]
@@ -354,14 +386,7 @@ public sealed partial class MapTests : IAsyncLifetime
 
         await Gm("alice", "!lvl 99");
         await Gm("alice", "!quest done 10105090"); // Opens To-Do; 500010 tracks settled MVP participation.
-        // The ticker spawns the MVPs within a second of start; ask until it is alive.
-        for (int i = 0; i < 20; i++)
-        {
-            await Gm("alice", "!mvp where 1");
-            var reply = await alice.Inbox.WaitAsync(e => e.IsGame(GmCommands.BroadcastNotify) && (System.Text.Encoding.UTF8.GetString(e.Body).Contains("MVP 1") || System.Text.Encoding.UTF8.GetString(e.Body).StartsWith("10214 ")), Wait);
-            if (System.Text.Encoding.UTF8.GetString(reply.Body).StartsWith("10214 ")) break;
-            await Task.Delay(300);
-        }
+        await AwaitAngelingAsync(alice);
         await Gm("alice", "!mvp goto 1"); // Poring Island 10214
         var (_, _, npcs) = await FollowSceneChange(alice);
         var angeling = npcs.Bases.FirstOrDefault(b => b.EntityTemplateID == 5020001)
@@ -377,7 +402,7 @@ public sealed partial class MapTests : IAsyncLifetime
             var player = _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Account == "alice");
             var boss = _app.Services.GetRequiredService<World>().Map(player.WorldScene).Units.OfType<MonsterUnit>()
                 .Single(m => m.Uid == (long)angeling.Uuid);
-            boss.Advance(MonsterService.NowMs);
+            boss.Advance(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             boss.Moving = false;
             boss.NextRoamMs = long.MaxValue;
             await _app.Services.GetRequiredService<SceneService>().TeleportInMapAsync(player,
@@ -420,6 +445,13 @@ public sealed partial class MapTests : IAsyncLifetime
             if (!minionsRetired) await Task.Delay(50);
         }
         Assert.True(minionsRetired, "Angeling's observed summon must create all three minions.");
+        // Healing a player Angeling is fighting counts as Healing Volume (the Healing tab).
+        await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(() =>
+        {
+            var player = _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Account == "alice");
+            _app.Services.GetRequiredService<CombatService>().HealedRecipient.Invoke(player, player, 500);
+            return Task.CompletedTask;
+        });
 
         // This phase verifies a prepared lethal settlement, not FLEE probability. Keep the real
         // cast/damage/award path, using the same deterministic hit seam as other settlement tests.
@@ -434,7 +466,7 @@ public sealed partial class MapTests : IAsyncLifetime
                     .Single(m => m.Uid == (long)angeling.Uuid);
                 Assert.False(player.Dead);
                 Assert.False(boss.Dead);
-                boss.Advance(MonsterService.NowMs);
+                boss.Advance(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 boss.Moving = false;
                 boss.NextRoamMs = long.MaxValue;
                 await _app.Services.GetRequiredService<SceneService>().TeleportInMapAsync(player,
@@ -517,7 +549,8 @@ public sealed partial class MapTests : IAsyncLifetime
             RecordRollbackAndStopRepeat(monster, before, after, damageRestored);
         Func<GameSession, MonsterUnit, long, Task> failDamage = (_, monster, _) =>
             monster.Uid == (long)angeling.Uuid ? Task.FromException(new IOException("Injected MVP damage callback refusal.")) : Task.CompletedTask;
-        combat.EventDamageRecorded.Add(failDamage);
+        // Only this step's hit fails its damage callback: the next step's kill must reach the settlement.
+        var failSub = combat.EventDamageRecorded.Subscribe(failDamage);
         try
         {
             await SwingWait.UntilDoneAsync(_app.Services.GetRequiredService<GameLoop>(), _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Account == alice.Account && s.Role != null), (long)angeling.Uuid);
@@ -526,7 +559,7 @@ public sealed partial class MapTests : IAsyncLifetime
             Assert.Equal((1L, 1L, false), await damageRestored.Task.WaitAsync(TimeSpan.FromSeconds(10)));
             Assert.Equal(0, ReceiptCount("event/mvp-settlement"));
         }
-        finally { combat.EventDamageRecorded.Remove(failDamage); combat.LethalRollbackObservedForTest = null; }
+        finally { failSub.Dispose(); combat.LethalRollbackObservedForTest = null; }
 
         // A failed source probe is an unknown outcome. Retain its original source and resolve it
         // on the next MVP tick; do not roll a second settlement while its result is unknown.
@@ -548,7 +581,8 @@ public sealed partial class MapTests : IAsyncLifetime
             await SwingWait.UntilDoneAsync(_app.Services.GetRequiredService<GameLoop>(), _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Account == alice.Account && s.Role != null), (long)angeling.Uuid);
             await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1000001, TargetId = (long)angeling.Uuid });
             Assert.Equal(0, (await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
-            await probeFault.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            try { await probeFault.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (TimeoutException error) { throw new InvalidOperationException(string.Join("\n", errors.Messages), error); }
             Assert.Equal(0, ReceiptCount("event/mvp-settlement"));
             Assert.Equal((1L, 1L, false), await unknownRestored.Task.WaitAsync(TimeSpan.FromSeconds(10)));
             Assert.Equal(0, ReceiptCount("event/mvp-settlement"));
@@ -671,6 +705,9 @@ public sealed partial class MapTests : IAsyncLifetime
         var report = await Next(alice, MvpService.ReportRank, MVPReportRankRsp.Parser);
         Assert.Equal((long)alice.Self!.Uuid, report.Info.EndPlayerId);
         Assert.Single(report.VersionList);
+        await alice.SendGameAsync(MvpService.ReportRank, new MVPReportRankReq { CfgId = 1, Tp = MVPRankType.Cure });
+        var healing = await Next(alice, MvpService.ReportRank, MVPReportRankRsp.Parser, r => r.Info.Tp == MVPRankType.Cure);
+        Assert.True(healing.Info.Teams.Single().Param1 >= 500);
         await alice.SendGameAsync(TaskService.TaskFollow, new TaskFollowReq { Id = 100014 });
         await Next(alice, TaskService.TaskFollow, TaskFollowResp.Parser); // wait for committed quest settlement
         await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(() =>
@@ -699,15 +736,7 @@ public sealed partial class MapTests : IAsyncLifetime
         try
         {
             await Gm("alice", "!lvl 99");
-            for (int attempt = 0; attempt < 20; attempt++)
-            {
-                await Gm("alice", "!mvp where 1");
-                var reply = await alice.Inbox.WaitAsync(e => e.IsGame(GmCommands.BroadcastNotify)
-                    && (System.Text.Encoding.UTF8.GetString(e.Body).Contains("MVP 1")
-                        || System.Text.Encoding.UTF8.GetString(e.Body).StartsWith("10214 ")), Wait);
-                if (System.Text.Encoding.UTF8.GetString(reply.Body).StartsWith("10214 ")) break;
-                await Task.Delay(200);
-            }
+            await AwaitAngelingAsync(alice);
             await Gm("alice", "!mvp goto 1");
             var (_, _, npcs) = await FollowSceneChange(alice);
             var angeling = npcs.Bases.FirstOrDefault(b => b.EntityTemplateID == 5020001)
@@ -721,7 +750,7 @@ public sealed partial class MapTests : IAsyncLifetime
                 var player = _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Account == "alice");
                 var boss = _app.Services.GetRequiredService<World>().Map(player.WorldScene).Units.OfType<MonsterUnit>()
                     .Single(m => m.Uid == uid);
-                boss.Advance(MonsterService.NowMs);
+                boss.Advance(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 boss.Moving = false;
                 boss.NextRoamMs = long.MaxValue;
                 await _app.Services.GetRequiredService<SceneService>().TeleportInMapAsync(player,
@@ -838,9 +867,9 @@ public sealed partial class MapTests : IAsyncLifetime
                 if (monster.Uid == uid) finalized.TrySetResult();
                 return Task.CompletedTask;
             };
-            combat.Killed.Insert(0, genericObserver); // before loot and quest callbacks
-            rewards.KillDropsGranted.Add(dropObserver);
-            combat.AfterLethalPublication.Add(afterLethal);
+            using var killedSub = combat.Killed.Subscribe(genericObserver, order: -1000); // before loot and quest callbacks
+            using var dropSub = rewards.KillDropsGranted.Subscribe(dropObserver);
+            using var afterSub = combat.AfterLethalPublication.Subscribe(afterLethal);
             mvp.AfterSettlementCommitForTest = _ => Task.FromException(new IOException("Injected committed MVP acknowledgement fault."));
             mvp.BeforeSettlementProbeForTest = _ =>
             {
@@ -909,9 +938,6 @@ public sealed partial class MapTests : IAsyncLifetime
                 mvp.AfterSettlementCommitForTest = null;
                 mvp.BeforeSettlementProbeForTest = null;
                 mvp.BeforeRetainedPublicationForTest = null;
-                combat.Killed.Remove(genericObserver);
-                combat.AfterLethalPublication.Remove(afterLethal);
-                rewards.KillDropsGranted.Remove(dropObserver);
             }
         }
     }
@@ -919,18 +945,11 @@ public sealed partial class MapTests : IAsyncLifetime
     [ClientDataFact]
     public void NavGridMatchesTheClient()
     {
-        var grid = NavGrid.Load(Path.Combine(RepoRoot(), "data", "nav", "sc_prontera_001_dynamicmapdata.bytes"));
+        var grid = NavGrid.Load(Path.Combine(ClientData.RepoRoot, "data", "nav", "sc_prontera_001_dynamicmapdata.bytes"));
         Assert.Equal(300, grid.Width);
         Assert.Equal(395, grid.Height);
         Assert.True(grid.IsWalkable(156.04f, -0.2f, 181.91f));  // born point
         Assert.False(grid.IsWalkable(1f, 0f, 1f));             // map corner, outside the walls
-    }
-
-    private static string RepoRoot()
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-            if (File.Exists(Path.Combine(dir.FullName, "Ro3Emu.slnx"))) return dir.FullName;
-        throw new DirectoryNotFoundException("repository root");
     }
 
 }

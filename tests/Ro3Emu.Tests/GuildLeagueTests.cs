@@ -54,6 +54,7 @@ public sealed partial class GuildLeagueTests : IAsyncLifetime
     private Task<T> Read<T>(Func<T> read) => Service<GameLoop>().InvokeAsync(() => Task.FromResult(read()));
     private Task OnLoop(Func<Task> action) => Service<GameLoop>().InvokeAsync(action);
     private GuildLeagueService League => Service<GuildLeagueService>();
+    private int _mapLoops;
 
     public async Task InitializeAsync()
     {
@@ -64,6 +65,7 @@ public sealed partial class GuildLeagueTests : IAsyncLifetime
             o.DataDir = _dataDir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = web; o.MicroGatePort = micro; o.GameGatePort = gate;
             o.SeasonStart = _opening.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture); o.GuildLeagueMinMembers = 2;
+            o.Loops.MapLoops = _mapLoops;
         }, _clock);
         SureHitRolls.Install(_app);
         await _app.StartAsync();
@@ -73,7 +75,6 @@ public sealed partial class GuildLeagueTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         await _app.StopAsync(); await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 

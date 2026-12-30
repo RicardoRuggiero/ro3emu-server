@@ -228,6 +228,40 @@ public sealed class DeadlinesTests : IAsyncLifetime
         });
     }
 
+    [Fact]
+    public async Task ADetachedNeverAttachedSessionTakesNoDeadlineUntilAttached()
+    {
+        var session = NewSession();
+        await OnLoop(() =>
+        {
+            _deadlines.Detach(session);
+            Assert.Equal(default, _deadlines.Set(session, "job", Epoch, (s, due, lease, ct) => Task.CompletedTask));
+            Assert.Equal(default, _deadlines.Capture(session));
+            Assert.Equal(0, _deadlines.Count);
+            _deadlines.Attach(session);
+            Assert.NotEqual(default, _deadlines.Set(session, "job", Epoch.AddYears(1), (s, due, lease, ct) => Task.CompletedTask));
+            Assert.Equal(1, _deadlines.Count);
+        });
+    }
+
+    [Fact]
+    public async Task ASessionStaysWithItsOwnDeadlinesAndDisposalDropsItsLiveEntries()
+    {
+        var session = NewSession();
+        using var other = new Deadlines(_loop, _clock);
+        await OnLoop(() =>
+        {
+            _deadlines.Set(session, "job", Epoch.AddYears(1), (s, due, lease, ct) => Task.CompletedTask);
+            // The slot is shared by every instance: a second one must not take over or drop the first one's entries.
+            Assert.Throws<InvalidOperationException>(() => other.Set(session, "job", Epoch, (s, due, lease, ct) => Task.CompletedTask));
+            Assert.Equal(1, _deadlines.Count);
+            _deadlines.Dispose();
+        });
+        await _deadlines.DisposalComplete.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, await OnLoop(() => _deadlines.Count));
+        Assert.Null(await OnLoop(() => _deadlines.ScheduledDue(session, "job")));
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private (WeakReference Session, WeakReference Capture) CreateAndDetach()
     {
@@ -241,6 +275,33 @@ public sealed class DeadlinesTests : IAsyncLifetime
         var references = (new WeakReference(session), new WeakReference(capture));
         _deadlines.Detach(session);
         return references;
+    }
+
+    [Fact]
+    public async Task SessionLoopsSetAndCancelWhileTheWorldTakesTheDueOnes()
+    {
+        // With Loops:Threads each session's loop sets and cancels its own entries while the world's loop ticks.
+        var sessions = Enumerable.Range(0, 4).Select(_ => NewSession()).ToArray();
+        static Task Never(GameSession s, DateTimeOffset due, DeadlineLease lease, CancellationToken token) => Task.CompletedTask;
+        using var stop = new CancellationTokenSource();
+        var ticker = Task.Run(() => { while (!stop.IsCancellationRequested) _deadlines.Tick(default); });
+        await Task.WhenAll(sessions.Select((session, n) => Task.Run(() =>
+        {
+            for (int i = 0; i < 20_000; i++)
+            {
+                _deadlines.Set(session, "k" + (i % 8), Epoch.AddHours(1 + (i * 7 + n) % 97), Never);
+                if (i % 3 == 0) _deadlines.Cancel(session, "k" + ((i + 1) % 8));
+                // Globals due now: the ticker takes them and their callbacks run on the loop meanwhile.
+                if (i % 5 == 0) _deadlines.SetGlobal("g" + n, Epoch, (_, _, _) => Task.CompletedTask);
+            }
+        })));
+        await stop.CancelAsync();
+        await ticker;
+        for (int i = 0; i < sessions.Length; i++) await OnLoop(() => _deadlines.Tick(default));
+        await Barrier();
+        int expected = sessions.Sum(s => Enumerable.Range(0, 8).Count(k => _deadlines.ScheduledLease(s, "k" + k) != null));
+        Assert.Equal(expected, _deadlines.Count);
+        Assert.Equal(expected, _deadlines.WaitingCount);
     }
 
     private GameSession NewSession()

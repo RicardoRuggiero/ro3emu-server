@@ -24,8 +24,10 @@ public sealed partial class AccountStore : IDisposable
     /// <summary>Generations of the stores' caches over this database, bumped by its writer.</summary>
     internal CacheGenerations Caches { get; } = new();
     private readonly Lazy<DbReadPool> _readers;
+    private readonly Lazy<DbReadPool> _panelReaders;
     private readonly Game.GameLoop? _loop;
     private readonly ILogger<AccountStore>? _log;
+    private readonly IHostApplicationLifetime? _lifetime;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _standingEconomyIssues = new();
 
     /// <summary>Stored rows the economy decoder could not read, each logged once: operations go on without them, so this is
@@ -44,19 +46,20 @@ public sealed partial class AccountStore : IDisposable
     private int _failNextEconomyAcknowledgementForTest;
     private int _failNextEconomyResolutionForTest;
     public DbAccessMetrics AccessMetrics { get; } = new();
-    /// <summary>Role snapshots installed for logins (C/D 14); every committed role write invalidates its parts.</summary>
+    /// <summary>Role snapshots installed for logins; every committed role write invalidates its parts.</summary>
     public RoleSnapshots Snapshots { get; } = new();
 
     private readonly Diagnostics.ServerMetrics? _metrics;
 
     public AccountStore(IOptions<ServerOptions> options, Diagnostics.ServerMetrics? metrics = null, Game.GameLoop? loop = null,
-        ILogger<AccountStore>? log = null)
+        ILogger<AccountStore>? log = null, IHostApplicationLifetime? lifetime = null)
     {
         _metrics = metrics;
         if (metrics != null) metrics.DbAccess = AccessMetrics;
         _loop = loop;
         _log = log;
-        // A half-done restore may have moved the live file away; opening now would create an empty realm (C/D 19).
+        _lifetime = lifetime;
+        // A half-done restore may have moved the live file away; opening now would create an empty realm.
         DatabaseRestore.ThrowIfUnfinished(options.Value.DataDir);
         PrivateFiles.Directory(options.Value.DataDir);
         _databasePath = Path.Combine(options.Value.DataDir, "ro3emu.db");
@@ -69,10 +72,19 @@ public sealed partial class AccountStore : IDisposable
             return EconomyCatalog.Load(options.Value.DataDir);
         });
         _economyCatalog = new(() => EconomyCatalog.Load(options.Value.GameDataDir ?? options.Value.DataDir));
-        _connectionString = $"Data Source={_databasePath}";
+        _connectionString = new SqliteConnectionStringBuilder { DataSource = _databasePath, Pooling = false }.ToString();
+        bool closedCleanly = CleanShutdown.Consume(_databasePath);
+        bool created = !File.Exists(_databasePath);
         using var db = OpenBootstrap();
         using (var wal = db.CreateCommand())
         {
+            // A new realm returns the pages retention frees to the disk (ReceiptRetention's incremental vacuum); the mode
+            // only takes before the first table, so an existing file keeps its own until `--vacuum` (DatabaseVacuum).
+            if (created)
+            {
+                wal.CommandText = "PRAGMA auto_vacuum=INCREMENTAL;";
+                wal.ExecuteNonQuery();
+            }
             // WAL (persistent in the file): readers stop blocking the writer, and a commit is an append instead of a
             // rollback-journal round trip (2.9-3.1 ms -> 0.5-0.8 ms per write in the audit's benchmark). synchronous
             // stays FULL (the bundled SQLite default, asserted in the tests): commits survive an OS crash / power loss,
@@ -82,41 +94,58 @@ public sealed partial class AccountStore : IDisposable
         }
         // SQLite gives the WAL and shared-memory files the database file's mode, so they follow it.
         PrivateFiles.Files(_databasePath, _databasePath + "-wal", _databasePath + "-shm");
-        using var cmd = db.CreateCommand();
-        cmd.CommandText = """
-            CREATE TABLE IF NOT EXISTS account (
-                name          TEXT PRIMARY KEY,
-                password_hash BLOB NOT NULL,
-                salt          BLOB NOT NULL,
-                created_utc   TEXT NOT NULL
-            );
-            -- Login finds an account in any letter case (AccountCredentialsRead); not unique, legacy spellings may coexist.
-            CREATE INDEX IF NOT EXISTS account_name_nocase ON account(name COLLATE NOCASE);
-            CREATE TABLE IF NOT EXISTS auth_token (
-                token       TEXT PRIMARY KEY,
-                kind        TEXT NOT NULL,
-                account     TEXT NOT NULL,
-                expires_utc INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS owner_revision (
-                kind TEXT NOT NULL,
-                id TEXT NOT NULL,
-                part TEXT NOT NULL,
-                revision INTEGER NOT NULL CHECK(revision >= 0),
-                PRIMARY KEY(kind,id,part)
-            );
-            CREATE TABLE IF NOT EXISTS owner_operation_receipt (
-                operation_id TEXT PRIMARY KEY,
-                family TEXT NOT NULL,
-                result BLOB NOT NULL
-            );
-            """;
-        cmd.ExecuteNonQuery();
-        _writer = new(() => new DbWriter(_connectionString, AccessMetrics, _metrics, _log)
-        { RoleWritesCommitted = Snapshots.Committed, Caches = Caches, StandingIssue = ReportStandingEconomyIssue });
+        if (options.Value.StartupIntegrityCheck && (!closedCleanly || options.Value.StartupIntegrityCheckAfterCleanShutdown))
+            VerifyStartupIntegrity(db, options.Value.StartupFullIntegrityCheck);
+        else if (closedCleanly && _log != null) LogStartupCheckSkipped(_log, _databasePath);
+        AppliedMigrations = DatabaseMigrations.Migrate(db, _log);
+        _writer = new(() => new DbWriter(_connectionString, AccessMetrics, _metrics, _log,
+            startup: new()
+            {
+                CacheMegabytes = Math.Clamp(options.Value.WriterCacheMegabytes, 8, 8192),
+                TerminalFault = HandleWriterTerminalFault,
+            })
+        {
+            RoleWritesCommitted = Snapshots.Committed, Caches = Caches, StandingIssue = ReportStandingEconomyIssue,
+            CommitDelayMs = Math.Clamp(options.Value.Testing.WriterCommitDelayMs, 0, 1000),
+        });
         _readers = new(() => new DbReadPool(_databasePath, AccessMetrics, _metrics, _log));
-        foreach (var plan in DatabaseSchema.Plans()) WriteSync<int>(plan);
+        _panelReaders = new(() => new DbReadPool(_databasePath, AccessMetrics, _metrics, _log, workerCount: 2, threadPrefix: "ro3-db-panel"));
     }
+
+    private void VerifyStartupIntegrity(SqliteConnection db, bool full)
+    {
+        using var check = db.CreateCommand();
+        check.CommandText = full ? "PRAGMA integrity_check(5)" : "PRAGMA quick_check(5)";
+        using var reader = check.ExecuteReader();
+        var rows = new List<string>();
+        while (reader.Read()) rows.Add(reader.GetString(0));
+        if (rows is ["ok"]) return;
+        string problem = string.Join("; ", rows);
+        if (_log != null) LogStartupIntegrityFailed(_log, _databasePath, problem);
+        throw new InvalidDataException($"Database startup integrity check failed: {problem}");
+    }
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "{DatabasePath} was closed cleanly and is unchanged: the startup integrity check is skipped")]
+    private static partial void LogStartupCheckSkipped(ILogger logger, string databasePath);
+
+    /// <summary>Set by a terminal writer fault: the close that follows is not clean (<see cref="CleanShutdown"/>).</summary>
+    private volatile bool _writerFaulted;
+
+    private void HandleWriterTerminalFault(Exception error)
+    {
+        _writerFaulted = true;
+        if (_lifetime == null) return;
+        if (_log != null) LogStoppingOnWriterFault(_log, error);
+        _lifetime.StopApplication();
+    }
+
+    [LoggerMessage(Level = LogLevel.Critical, Message = "SQLite startup integrity check failed for {DatabasePath}: {Problem}")]
+    private static partial void LogStartupIntegrityFailed(ILogger logger, string databasePath, string problem);
+
+    [LoggerMessage(Level = LogLevel.Critical, Message = "Stopping host after terminal database writer failure")]
+    private static partial void LogStoppingOnWriterFault(ILogger logger, Exception exception);
+
+    internal int AppliedMigrations { get; }
 
     internal string DatabasePath => _databasePath;
     internal EconomyCatalog EconomyCatalog => _economyCatalog.Value;
@@ -130,6 +159,32 @@ public sealed partial class AccountStore : IDisposable
     internal bool ConsumeEconomyResolutionFaultForTest() =>
         Interlocked.Exchange(ref _failNextEconomyResolutionForTest, 0) != 0;
     internal RoleItemPlanBuilder NewTransaction() => new(this);
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, string[]> _fieldGainsDirty = new();
+    /// <summary>A role with field kills in memory and the role parts (besides inventory and progress) they touched; null
+    /// when they are written.</summary>
+    internal void FieldGainsDirty(long role, IEnumerable<string>? parts)
+    {
+        if (parts != null) _fieldGainsDirty[role] = [.. parts];
+        else _fieldGainsDirty.TryRemove(role, out _);
+    }
+
+    /// <summary>Stage C3 fail-closed check: only a role's own field checkpoint writes its inventory or progress while
+    /// deferred kills are in memory. Anything else reached SQL without the barrier and would lose or double them.</summary>
+    private void RequireFieldGainsWritten(DbPlan plan)
+    {
+        if (_fieldGainsDirty.IsEmpty || plan is EconomyTransactionPlan { IsFieldCheckpoint: true }) return;
+        foreach (var key in plan.RoleWrites)
+            if (_fieldGainsDirty.TryGetValue(key.RoleId, out var parts) &&
+                (key.Part is RevisionStore.Inventory or RevisionStore.Progress || parts.Contains(key.Part)))
+                throw new InvalidOperationException($"{plan.Label} writes role {key.RoleId} before its field kills are written.");
+    }
+
+    private ItemGuidBlocks? _itemGuids;
+    /// <summary>Stage C2: item guids the loop hands out before their rows are written (field-kill checkpoints).</summary>
+    internal ItemGuidBlocks ItemGuids => LazyInitializer.EnsureInitialized(ref _itemGuids,
+        // Straight to the writer: its continuation runs on the thread pool, never back on a loop permit that has ended.
+        () => new(size => Writer.ExecuteAsync<long>(Prepare(new ItemGuidBlockPlan(size)))));
 
     /// <summary>Compatibility reads and online backup only. Runtime writes must enter DbWriter.</summary>
     internal SqliteConnection Open([System.Runtime.CompilerServices.CallerMemberName] string source = "read")
@@ -169,10 +224,16 @@ public sealed partial class AccountStore : IDisposable
     /// account has the name and the sign-in was told not to register it (ServerOptions.RefuseUnknownAccounts).</summary>
     public enum LoginResult { Ok, Registered, BadPassword, Banned, Unknown }
 
-    private bool OnLoop => _loop?.IsOnLoop == true || _metrics != null && ReferenceEquals(ServerMetrics.LoopOwner, _metrics);
+    internal bool OnLoop => _loop?.IsOnLoop == true || _metrics != null && ReferenceEquals(ServerMetrics.LoopOwner, _metrics);
     private DbWriter Writer { get { lock (_runtimeGate) { ObjectDisposedException.ThrowIf(_disposed, this); return _writer.Value; } } }
+    /// <summary>Whether <paramref name="plan"/>'s own statements ran in a committed transaction (not a receipt replay).</summary>
+    internal bool RanStatements(DbPlan plan) => Writer.RanStatements(plan);
     internal Action<string>? BeforeCommitForTest { get => Writer.BeforeCommitForTest; set => Writer.BeforeCommitForTest = value; }
+    internal Action? BeforeGroupCommitForTest { get => Writer.BeforeGroupCommitForTest; set => Writer.BeforeGroupCommitForTest = value; }
+    internal TimeSpan[] WriterCommitRetryDelaysForTest { get => Writer.CommitRetryDelays; set => Writer.CommitRetryDelays = value; }
+    internal bool IsWriterFailed => _writer.IsValueCreated && _writer.Value.IsTerminalFailed;
     private DbReadPool Readers { get { lock (_runtimeGate) { ObjectDisposedException.ThrowIf(_disposed, this); return _readers.Value; } } }
+    private DbReadPool PanelReaders { get { lock (_runtimeGate) { ObjectDisposedException.ThrowIf(_disposed, this); return _panelReaders.Value; } } }
     internal async Task<T> WriteAsync<T>(DbPlan plan)
     {
         plan = Prepare(plan);
@@ -180,9 +241,17 @@ public sealed partial class AccountStore : IDisposable
         RecordResolvedCommit(plan, result);
         return result;
     }
+    /// <summary>The writer's background lane: durable upkeep that waits for an idle writer (<see cref="DbWriter.ExecuteInBackgroundAsync{T}"/>).</summary>
+    internal async Task<T> WriteInBackgroundAsync<T>(DbPlan plan, Action<TimeSpan>? ran = null)
+    {
+        plan = Prepare(plan);
+        T result = await Writer.ExecuteInBackgroundAsync<T>(plan, ran);
+        RecordResolvedCommit(plan, result);
+        return result;
+    }
     /// <summary>Test barrier: a lazy write's capture is taken, its submission to the writer has not happened yet.</summary>
     internal Func<string, Task>? BeforeLazyWriteForTest { get; set; }
-    /// <summary>The writer's lazy lane for a plan whose expectations the caller captured (C/D 18 position).</summary>
+    /// <summary>The writer's lazy lane for a plan whose expectations the caller captured (for example, lazy position writes).</summary>
     internal async Task<T> WriteLazyAsync<T>(DbPlan plan)
     {
         if (BeforeLazyWriteForTest is { } beforeLazy) await beforeLazy(plan.Label);
@@ -196,7 +265,8 @@ public sealed partial class AccountStore : IDisposable
     internal Action<string>? AfterWriterCommitForTest { set => Writer.AfterCommitForTest = value; }
     /// <summary>Converted owner families retain their full capability through receipt/apply.
     /// This does not enable async writes for legacy families.</summary>
-    internal async Task<T> WriteOwnedAsync<T>(DbPlan plan)
+    internal Task<T> WriteOwnedAsync<T>(DbPlan plan) => OnWorldWhenSharedAsync(plan, () => WriteOwnedCoreAsync<T>(plan));
+    private async Task<T> WriteOwnedCoreAsync<T>(DbPlan plan)
     {
         plan = Prepare(plan);
         if (_loop?.IsOnLoop == true && _loop.Owners is { } owners)
@@ -222,8 +292,10 @@ public sealed partial class AccountStore : IDisposable
     }
     /// <summary>Family envelopes resolve their own retained receipt after an ambiguous writer ACK.</summary>
     internal Func<string, Task>? BeforeEconomyResolveForTest { get; set; }
-    /// <summary>Resolve E03's retained typed result before owner Apply when the writer ACK is lost.</summary>
-    internal async Task<object?[]> WriteEscrowEconomyAsync(DbPlan plan, EscrowEconomyIntent intent, RoleItemPlan child)
+    /// <summary>Resolve an escrow plan's retained typed result before owner Apply when the writer ACK is lost.</summary>
+    internal Task<object?[]> WriteEscrowEconomyAsync(DbPlan plan, EscrowEconomyIntent intent, RoleItemPlan child) =>
+        OnWorldWhenSharedAsync(plan, () => WriteEscrowEconomyCoreAsync(plan, intent, child));
+    private async Task<object?[]> WriteEscrowEconomyCoreAsync(DbPlan plan, EscrowEconomyIntent intent, RoleItemPlan child)
     {
         plan = Prepare(plan);
         if (_loop?.IsOnLoop == true && _loop.Owners is { } owners)
@@ -267,8 +339,11 @@ public sealed partial class AccountStore : IDisposable
         catch { RequireOwnerRecovery(plan, intent.OperationId); throw; }
         return result;
     }
-    internal async Task<object?[]> WriteFamilyEconomyAsync(DbPlan plan, EconomyMutation mutation, int expectedIds,
-        int expectedChildren)
+    internal Task<object?[]> WriteFamilyEconomyAsync(DbPlan plan, EconomyMutation mutation, int expectedIds,
+        int expectedChildren, FieldCheckpointItemPlan? checkpointRows = null) =>
+        OnWorldWhenSharedAsync(plan, () => WriteFamilyEconomyCoreAsync(plan, mutation, expectedIds, expectedChildren, checkpointRows));
+    private async Task<object?[]> WriteFamilyEconomyCoreAsync(DbPlan plan, EconomyMutation mutation, int expectedIds,
+        int expectedChildren, FieldCheckpointItemPlan? checkpointRows = null)
     {
         plan = Prepare(plan);
         if (_loop?.IsOnLoop == true && _loop.Owners is { } owners)
@@ -296,7 +371,7 @@ public sealed partial class AccountStore : IDisposable
                 if (BeforeEconomyResolveForTest is { } beforeResolve)
                     await beforeResolve(mutation.OperationId);
                 resolved = await ReadAsync<object?[]?>(new EconomyReceiptResolveReadPlan(mutation, expectedIds,
-                    expectedChildren));
+                    expectedChildren, checkpointRows));
             }
             catch (EconomyOperationConflictException) { throw; }
             catch (Exception readError)
@@ -326,6 +401,8 @@ public sealed partial class AccountStore : IDisposable
         _log?.LogError("Owner operation {Operation} quarantined its participants for recovery", operationId ?? plan.OperationId);
     }
     internal Task<T> ReadAsync<T>(DbReadPlan plan) => Readers.ExecuteAsync<T>(plan);
+    /// <summary>Dedicated read pool for web panel queries so admin/analytics reads cannot starve gameplay reads.</summary>
+    internal Task<T> ReadPanelAsync<T>(DbReadPlan plan) => PanelReaders.ExecuteAsync<T>(plan);
     /// <summary>Test/diagnostic observer of synchronous writes (plan label, on loop).</summary>
     internal Action<string, bool>? WriteSyncObserved { get; set; }
     internal Action<DbPlan, bool>? WriteSyncPlanObserved { get; set; }
@@ -340,7 +417,7 @@ public sealed partial class AccountStore : IDisposable
     }
     /// <summary>Keep the owners' committed vectors exact: a commit resolved on the loop is recorded; one resolved
     /// elsewhere (a test, an HTTP endpoint, a micro service thread) marks its roles, whose owner vectors are then not
-    /// served until a SQL read resynchronizes them (C/D 16).</summary>
+    /// served until a SQL read resynchronizes them.</summary>
     internal void RecordResolvedCommit(DbPlan plan, object? result)
     {
         if (plan.IsReplay) return;
@@ -353,7 +430,7 @@ public sealed partial class AccountStore : IDisposable
     }
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, long> _unrecordedCommits = new();
 
-    /// <summary>C/D 16: a role's expected vector for a plan - the owner's when it is exact, else SQL (which also
+    /// <summary>A role's expected vector for a plan - the owner's when it is exact, else SQL (which also
     /// resynchronizes an attached owner whose commits were made off the loop).</summary>
     internal RoleRevisionVector RoleVector(long role, bool sqlOnly = false)
     {
@@ -414,7 +491,7 @@ public sealed partial class AccountStore : IDisposable
     internal long VectorCacheHits, VectorCacheRetries;
 
     /// <summary>
-    /// C/D 16: an attached role's committed vector from its owner, or null (then read it from SQL). A legacy write of
+    /// An attached role's committed vector from its owner, or null (then read it from SQL). A legacy write of
     /// an attached role captures its expected vector here instead of a synchronous SQL read on the loop. The owner
     /// records every commit made on the loop; should the cache ever be behind, the writer refuses the capture and
     /// the legacy write recaptures from SQL and retries once, which is exactly the old read-then-write behaviour
@@ -446,10 +523,29 @@ public sealed partial class AccountStore : IDisposable
             plan.ExpectEntities([.. plan.EntityWrites.Distinct().Select(key => ReadSync<OwnerRevisionValue>(new OwnerRevisionReadPlan(key)))]);
         return cached;
     }
+    /// <summary>
+    /// Stage E1: a shared entity's revisions are the world loop's. An owned commit from a map loop (a player's bag
+    /// exchange that also pays a guild, an auction or a caravan) checks, writes and records on the world's loop, under
+    /// the keys its operation holds; the player's own publication afterwards stays on the caller's loop.
+    /// </summary>
+    private Task<T> OnWorldWhenSharedAsync<T>(DbPlan plan, Func<Task<T>> write)
+    {
+        if (_loop?.IsOnLoop != true || _loop.Shards is not { Enabled: true } shards || shards.Current == Game.LoopShards.World
+            || !WritesShared(plan)) return write();
+        return shards.RunOnWorldAsync(write);
+    }
+    private static bool WritesShared(DbPlan plan)
+    {
+        var owned = plan.RoleEntityWrites;
+        return plan.EntityDeltaWrites.Count != 0 || plan.EntityWrites.Any(key => !owned.Any(item => item.Key == key));
+    }
+
     private DbPlan Prepare(DbPlan plan)
     {
         plan.ResolveRoleWrites(this);
+        RequireFieldGainsWritten(plan);
         FlushStagedFor(plan);
+        ObserveBotWrite(plan);
         var roles = plan.RolePins.Concat(plan.RoleWrites.Select(key => key.RoleId)).Distinct().ToArray();
         if (roles.Length != 0 && plan.ExpectedRevisions is null)
             throw new InvalidOperationException($"Role-writing plan {plan.Label} has no captured lifecycle vector.");
@@ -462,6 +558,15 @@ public sealed partial class AccountStore : IDisposable
         foreach (var key in entities)
             if (!plan.ExpectedEntities!.ContainsKey(key))
                 throw new InvalidOperationException($"Missing captured entity {key} for {plan.Label}.");
+        if (_loop?.IsOnLoop == true && _loop.Shards is { } shards)
+        {
+            // Stage E1 accounting: a shared entity's write belongs to the world loop, a role's (and an entity of one
+            // role's, DbPlan.RoleEntityWrites) to its session's loop.
+            var owned = plan.RoleEntityWrites;
+            if (WritesShared(plan)) shards.TouchWorld("db-entity");
+            foreach (long role in roles.Concat(owned.Select(item => item.Role)).Distinct())
+                shards.ReserveRole(role, "db-role");
+        }
         if (_loop?.IsOnLoop == true && _loop.Owners?.Current is { } context)
         {
             if (context.RuntimeOnly && (plan.RoleWrites.Count != 0 || plan.EntityWrites.Count != 0 || plan.EntityDeltaWrites.Count != 0)
@@ -486,7 +591,7 @@ public sealed partial class AccountStore : IDisposable
         ReadSyncObserved?.Invoke(plan.Label, OnLoop);
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         try { return Readers.ExecuteLegacySync<T>(plan); }
-        finally { AccessMetrics.LegacyWait(started, OnLoop, label: plan.Label); }
+        finally { AccessMetrics.LegacyWait(started, OnLoop, label: plan.WaitLabel); }
     }
 
     /// <summary>True when the account exists and the password matches (no registration, unlike Login).</summary>
@@ -585,6 +690,19 @@ public sealed partial class AccountStore : IDisposable
     private static Task<bool> MatchesAsync(string password, AccountCredentials existing)
         => Task.Run(() => CryptographicOperations.FixedTimeEquals(existing.Hash, AccountHash.Hash(password, existing.Salt)));
 
+    /// <summary>
+    /// The spelling each account last typed at /sdk/login. The client keeps that spelling and only asks for its GM button
+    /// when the role's account equals it, case-sensitively (Lua LC_DAL_GM [GMPanelCapability] identity check); everything
+    /// server-side keeps the stored name. In memory: after a restart the stored name is sent until the next login.
+    /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _typedNames = new(StringComparer.OrdinalIgnoreCase);
+
+    public void RecordTypedName(string account, string typed) => _typedNames[account] = typed;
+
+    /// <summary>The account name to show the client: its typed spelling when it is the same name, else the stored one.</summary>
+    public string ClientAccount(string account) =>
+        _typedNames.TryGetValue(account, out var typed) && string.Equals(typed, account, StringComparison.OrdinalIgnoreCase) ? typed : account;
+
     /// <summary>Token returned by /sdk/login, presented as the verifySdk ticket.</summary>
     public string IssueSdkToken(string account) => IssueToken("sdk", account, 24);
     public Task<string> IssueSdkTokenAsync(string account) => IssueTokenAsync("sdk", account, 24);
@@ -633,8 +751,16 @@ public sealed partial class AccountStore : IDisposable
             {
                 if (_disposed) return;
                 _disposed = true;
-                try { if (_writer.IsValueCreated) _writer.Value.Dispose(); }
-                finally { if (_readers.IsValueCreated) _readers.Value.Dispose(); }
+                // Readers first: SQLite copies the WAL into the file and removes it only when the last connection closes and
+                // that one may write, so the writer closes last (CleanShutdown wants no WAL left).
+                try
+                {
+                    try { if (_readers.IsValueCreated) _readers.Value.Dispose(); }
+                    finally { if (_panelReaders.IsValueCreated) _panelReaders.Value.Dispose(); }
+                }
+                finally { if (_writer.IsValueCreated) _writer.Value.Dispose(); }
+                // Reached only when no worker threw; a worker that outlived its stop timeout may still write, so no marker then.
+                if (!_writerFaulted && PersistenceWorkersExited.IsCompletedSuccessfully) CleanShutdown.Write(_databasePath);
             }
         }
         if (_loop?.IsWorkerActive == true)
@@ -653,7 +779,8 @@ public sealed partial class AccountStore : IDisposable
         {
             lock (_runtimeGate)
                 return Task.WhenAll(_writer.IsValueCreated ? _writer.Value.WorkerExited : Task.CompletedTask,
-                    _readers.IsValueCreated ? _readers.Value.WorkersExited : Task.CompletedTask);
+                    _readers.IsValueCreated ? _readers.Value.WorkersExited : Task.CompletedTask,
+                    _panelReaders.IsValueCreated ? _panelReaders.Value.WorkersExited : Task.CompletedTask);
         }
     }
 }

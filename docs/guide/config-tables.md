@@ -53,6 +53,31 @@ To read a new field, add a property to the view; don't write the field name in t
 `ConfigViewTests.ClientFieldNamesLiveInTheConfigViews` counts the field names still written outside the views. The
 count only goes down.
 
+The views and the `GameData` helpers read a field through `JsonFields.TryGetField`. A row of 16 fields or more that is
+read often (its eighth read) gets an index of its fields, so a read does not scan the 70-114 properties of a SkillConfig,
+NPCConfig or ItemConfig row. A row read once, as a scan of the whole table, is not indexed. Code that reads a config row
+directly on a hot path uses `row.TryGetField(name, out var value)` rather than `TryGetProperty`; the result is the same.
+
+## Key/value constant tables
+
+Some client tables map a named parameter directly to a value (`PublicParamConfig`, `ActivityConstant`,
+`MultiverseConstant`, `GVGConfig`) or to a row whose `_kValue` holds the value (`GuildSettingConfig`). Declare a view
+for those with `[ConfigConstants]` and `[ConfigConstant]`:
+
+```csharp
+[ConfigConstants("GuildSettingConfig", ValueField = "_kValue")]
+public readonly partial record struct GuildSettings(IReadOnlyDictionary<string, JsonElement> Values)
+{
+    [ConfigConstant("GuildMap")] public partial long? GuildMap { get; }
+    [ConfigConstant("GuildCreateCost")] public partial long[]? GuildCreateCost { get; }
+}
+```
+
+- Every property is nullable: `null` means the key is absent, while `0` is a real configured value.
+- Callers read through `PublicParams.Of(_data).TrumpetWordLimit ?? 50` (or `GuildSettings.Of(_data)`).
+- `ConfigValidator` checks every declared key's kind at startup, and requires every non-`Optional` key to be present on
+  a client export.
+
 ## The startup check
 
 `GameData.Preload` runs `ConfigValidator` over every view before the gates open:

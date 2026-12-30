@@ -21,6 +21,7 @@ public sealed class FlyingDragonTests : IAsyncLifetime
     private readonly string _dataDir = Path.Combine(Path.GetTempPath(), "ro3emu-dragon-" + Guid.NewGuid().ToString("N"));
     private WebApplication _app = null!;
     private string _http = "";
+    private int _mapLoops;
 
     private T Service<T>() where T : notnull => _app.Services.GetRequiredService<T>();
 
@@ -31,6 +32,7 @@ public sealed class FlyingDragonTests : IAsyncLifetime
         {
             o.DataDir = _dataDir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = httpPort; o.MicroGatePort = microPort; o.GameGatePort = gamePort;
+            o.Loops.MapLoops = _mapLoops;
         });
         await _app.StartAsync();
         _http = $"http://127.0.0.1:{httpPort}";
@@ -39,7 +41,6 @@ public sealed class FlyingDragonTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         await _app.StopAsync(); await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -142,6 +143,106 @@ public sealed class FlyingDragonTests : IAsyncLifetime
         // The same role waits DragonTaskWaitTime before its next ritual.
         await Gm(alice, $"!item {LordsMane} 1");
         Assert.Equal(ErrorCodes.DragonCooldown, await Ask(alice, FlyingDragonService.Start, new FlyingDragonStartProduceReq()));
+    }
+
+    [ClientDataFact]
+    public async Task EveryoneIsToldOnceWhenTheBarFillsByTimeAndALateAccelerationGetsTheFullView()
+    {
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        await Gm(alice, $"!item {LordsMane} 1");
+        await Beside(alice, 107);
+        Assert.Equal(0, await Ask(alice, FlyingDragonService.Start, new FlyingDragonStartProduceReq()));
+        // Two seconds short of full (never full already when the GM's own push goes out): the bar then fills with no
+        // request from anyone.
+        await Gm(alice, "!dragon progress 9900");
+        static bool FullBar(FlyingDragonProductNotify n) => n.Info.Status == FlyingDragonProductStatus.Product
+            && n.Info.ProductInfo.ReleaseProgress == 10000;
+        await Next(bob, FlyingDragonService.Notify, FlyingDragonProductNotify.Parser, FullBar);
+        await Next(alice, FlyingDragonService.Notify, FlyingDragonProductNotify.Parser, FullBar);
+        // Only once: the next ticks (one a second) send nothing more.
+        await Assert.ThrowsAsync<TimeoutException>(() => bob.Inbox.WaitAsync(e => e.IsGame(FlyingDragonService.Notify)
+            && FullBar(FlyingDragonProductNotify.Parser.ParseFrom(e.Body)), TimeSpan.FromSeconds(2.5)));
+
+        // A panel left open past the full bar still offers acceleration: refused, but its owner gets the full view.
+        Assert.Equal(ErrorCodes.DragonDone, await Ask(alice, FlyingDragonService.Accelerate, new FlyingDragonSelfAccelerateReq()));
+        await Next(alice, FlyingDragonService.Notify, FlyingDragonProductNotify.Parser, FullBar);
+        Assert.Equal(0, await Ask(alice, FlyingDragonService.Complete, new FlyingDragonCompleteProduceReq()));
+        await Next(bob, FlyingDragonService.Notify, FlyingDragonProductNotify.Parser,
+            n => n.Info.Status == FlyingDragonProductStatus.Ceremony && n.Info.CeremonyInfo.CanThumbsUp);
+    }
+
+    /// <summary>
+    /// The ritual is the world's (stage E1.5): a start, an assist, the ceremony and a thumbs-up from players on map loops
+    /// run on the world's loop, each payment under its payer's lock on its payer's loop.
+    /// </summary>
+    [ClientDataFact]
+    public async Task ARitualsRequestsRunOnTheWorldsLoop()
+    {
+        await _app.StopAsync(); await _app.DisposeAsync();
+        _mapLoops = 2;
+        await InitializeAsync();
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        await Gm(alice, $"!item {LordsMane} 1");
+        await Beside(alice, 107);
+        var shards = Service<LoopShards>();
+        await Service<GameLoop>().InvokeAsync(() =>
+        {
+            Assert.NotEqual(LoopShards.World, shards.ShardOf(Session(alice)));
+            Assert.NotEqual(LoopShards.World, shards.ShardOf(Session(bob)));
+            shards.Reset();
+            return Task.CompletedTask;
+        });
+        Assert.Equal(0, await Ask(alice, FlyingDragonService.Start, new FlyingDragonStartProduceReq()));
+        Assert.Equal(0, Count(alice, LordsMane));
+        long coins = Count(bob, MintedCoin);
+        Assert.Equal(0, await Ask(bob, FlyingDragonService.Assist, new FlyingDragonAssistProduceReq()));
+        Assert.True(Count(bob, MintedCoin) > coins);
+        await Gm(alice, "!dragon progress 10000");
+        Assert.Equal(0, await Ask(alice, FlyingDragonService.Complete, new FlyingDragonCompleteProduceReq()));
+        await Beside(bob, 108);
+        await Service<GameLoop>().InvokeAsync(() =>
+        {
+            Assert.NotEqual(LoopShards.World, shards.ShardOf(Session(bob)));
+            return Task.CompletedTask;
+        });
+        Assert.Equal(0, await Ask(bob, FlyingDragonService.ThumbsUp, new FlyingDragonCeremonyThumbsUpReq()));
+        var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(shards.Snapshot(400));
+        Assert.Equal(2, snapshot.GetProperty("mapLoops").GetInt32());
+        Assert.True(snapshot.GetProperty("worldCommits").GetInt64() > 0); // the ritual's rows commit on the world's loop
+        Assert.DoesNotContain(snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}"),
+            o => o.Contains("flying dragon", StringComparison.Ordinal) || o.Contains("economic request", StringComparison.Ordinal)
+                || o.StartsWith("lock W->M", StringComparison.Ordinal));
+    }
+
+    [ClientDataFact]
+    public async Task ARedPacketPaysItsHelpersAndReturnsTheRestAtTheCeremonyWithoutTheRealm()
+    {
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        await Gm(alice, $"!item {LordsMane} 1");
+        await Gm(alice, "!zeny 100000");
+        await Beside(alice, 107);
+        long zeny = Count(alice, 1);
+        // Packet 1: DragonTaskResortRank[0] per helper, for DragonTaskHelpTimes helpers.
+        Assert.Equal(0, await Ask(alice, FlyingDragonService.Start, new FlyingDragonStartProduceReq { ExtraRewardIndex = 1 }));
+        long packet = zeny - Count(alice, 1), share = packet / 10;
+        Assert.True(share > 0);
+        long coins = Count(bob, MintedCoin);
+        Assert.Equal(0, await Ask(bob, FlyingDragonService.Assist, new FlyingDragonAssistProduceReq()));
+        Assert.True(Count(bob, MintedCoin) > coins);
+
+        await Gm(alice, "!dragon progress 10000");
+        Assert.Equal(0, await Ask(alice, FlyingDragonService.Complete, new FlyingDragonCompleteProduceReq()));
+        // Start, assist and the ceremony with its refund letter never take the realm (the ritual's timers do).
+        var loop = Service<GameLoop>();
+        var report = System.Text.Json.JsonSerializer.SerializeToNode(
+            await loop.InvokeAsync(() => Task.FromResult(loop.Owners!.Snapshot())))!;
+        Assert.DoesNotContain(report["realmByOrigin"]!.AsObject(), o => o.Key.Contains("8296") || o.Key.Contains("8297")
+            || o.Key.Contains("mail"));
+        // The nine unclaimed shares come back by mail 1116.
+        Assert.Contains(Box(alice).Letters, l => l.TemplateId == 1116 && l.Attachments.Any(a => a.Entry == 1 && a.Count == packet - share));
     }
 
     [ClientDataFact]

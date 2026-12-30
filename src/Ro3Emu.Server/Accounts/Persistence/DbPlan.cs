@@ -12,11 +12,21 @@ public abstract class DbPlan
     internal abstract object? Execute(SqliteConnection connection, SqliteTransaction transaction);
     internal abstract int Bytes { get; }
     internal abstract string Label { get; }
+    /// <summary>Names a synchronous loop wait on this plan in the metrics (loopWaits); a plan writing one of several
+    /// parts adds which one.</summary>
+    internal virtual string WaitLabel => Label;
     // A role-writing plan must declare every storage part it changes. The writer checks
     // the captured vector and advances each distinct part in its business transaction.
     internal virtual IReadOnlyList<RoleRevisionKey> RoleWrites => [];
+    /// <summary>Role blob columns this plan sets to exactly these bytes when it commits (a subset of <see cref="RoleWrites"/>):
+    /// the snapshot may serve them afterwards instead of forgetting the part.</summary>
+    internal virtual IReadOnlyList<(long Role, string Column, byte[] Value)> WrittenBlobs => [];
     internal virtual IReadOnlyList<long> RolePins => [.. RoleWrites.Select(key => key.RoleId).Distinct()];
     internal virtual IReadOnlyList<OwnerRevisionKey> EntityWrites => [];
+    /// <summary>The <see cref="EntityWrites"/> that each belong to one role (a payout obligation row), with that role:
+    /// stage E1 counts them on the role's loop instead of the world's. Accounting only; plans that wrap others forward
+    /// it. Not a field of the key, which receipts fingerprint.</summary>
+    internal virtual IReadOnlyList<(OwnerRevisionKey Key, long Role)> RoleEntityWrites => [];
     // Writer-evaluated deltas read the latest aggregate inside BEGIN, then CAS-bump its
     // revision. They contain no detached replacement state to relabel at admission.
     internal virtual IReadOnlyList<OwnerRevisionKey> EntityDeltaWrites => [];
@@ -57,6 +67,9 @@ public abstract class DbReadPlan
     internal abstract object? Execute(SqliteConnection connection, SqliteTransaction transaction);
     internal abstract int Bytes { get; }
     internal abstract string Label { get; }
+    /// <summary>Names a synchronous loop wait on this read in the metrics (loopWaits); a read of one of several parts
+    /// adds which one.</summary>
+    internal virtual string WaitLabel => Label;
 }
 
 internal static class DbSql

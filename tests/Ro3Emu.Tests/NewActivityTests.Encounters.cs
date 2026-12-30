@@ -80,12 +80,12 @@ public sealed partial class NewActivityTests
         {
             var dummy = await Service<GameLoop>().InvokeAsync(() => Task.FromResult(Service<World>().AllUnits()
                 .OfType<MonsterUnit>().Single(m => m.InstanceId == instance)));
-            await OnLoop(() => { Session(bot).SkillCds.Clear(); return Task.CompletedTask; });
+            await OnLoop(() => { Session(bot).Combat.SkillCds.Clear(); _clock.AdvanceSeconds(2); return Task.CompletedTask; });
             await bot.SendGameAsync(MsgId.Walk, new WalkReq { Pos = dummy.Pos, BStop = true, SpeedRate = 1 });
             await bot.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1001001, TargetId = dummy.Uid });
             Assert.Equal(0, (await Next(bot, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
             var hit = await Next(bot, CombatService.SkillHit, SkillHitInfo.Parser, h => h.Dsts.Any(d => d.DstID == dummy.Uid && d.Damage > 0));
-            var report = await Next(bot, CombatService.DamageStatistics, DamageStatisticsNotify.Parser, n => n.Damages.Any(d => d.DamageTargetId == dummy.Uid));
+            var report = await Next(bot, CombatService.DamageStatistics, DamageStatisticsNotify.Parser, n => n.Damages.Any(d => d.DamageTargetId == dummy.Uid && d.DamageValue > 0)); // a missed swing reports its 0 first
             var entry = Assert.Single(report.Damages);
             Assert.Equal(role, entry.DamageSourceId);
             Assert.Equal(hit.Dsts.Single(d => d.DstID == dummy.Uid).Damage, entry.DamageValue);
@@ -94,7 +94,6 @@ public sealed partial class NewActivityTests
             for (var until = DateTime.UtcNow.AddSeconds(5); dummy.Hp != dummy.Template.MaxHp && DateTime.UtcNow < until;) await Task.Delay(10);
             Assert.Equal(dummy.Template.MaxHp, dummy.Hp);
             await bot.SendGameAsync(CombatService.SkillInterrupt, new NullArg());
-            await Task.Delay(600); // a swing cancelled by a move holds the next one (CombatService.CancelCastAsync)
         }
         await bot.SendGameAsync(DungeonService.Enter, new EnterDungeonReq { SceneEntry = 2100009 });
         Assert.Equal(0, (await Next(bot, DungeonService.Enter, EnterDungeonRsp.Parser)).Result);
@@ -138,9 +137,16 @@ public sealed partial class NewActivityTests
         Assert.Equal(0, (await Next(bot, 84061, TrainingChallengeModeResp.Parser)).Result);
         long challenge = await LoadPrivate(bot, 2100011);
         await bot.SendGameAsync(DungeonService.ClientEvent, new ClientDungeonEvent { StrCmd = "OnPileChallengeStart" });
-        await Next(bot, DungeonService.BaseInfo, DungeonBaseInfoNotify.Parser,
+        var started = await Next(bot, DungeonService.BaseInfo, DungeonBaseInfoNotify.Parser,
             r => r.DungeonId == challenge && r.Vars.Any(v => v.VarId == 3500000 && v.Vi64.Any(t => t > 0)));
+        // UI_Sys_GVE_BattleBeginsPanel's "3, 2, 1, Battle Begins" (vars 302 {ms, UIWord}, 301 the instant it ends), then
+        // the 60 s count: LC_System_Piling opens the client's DPS count at CTrainFinishTime - 60 s.
+        Assert.Equal(new long[] { 3000, 50074 }, started.Vars.Single(v => v.VarId == DungeonService.CountdownEffectParamsVar).Vi64);
+        long begin = started.Vars.Single(v => v.VarId == DungeonService.CountdownEffectTimestampVar).Vi64.Single();
+        Assert.Equal(begin + 60000, started.Vars.Single(v => v.VarId == 3500000).Vi64.Single());
+        Assert.Equal(_clock.GetUtcNow().ToUnixTimeMilliseconds() + 3000, begin);
         await bot.SendGameAsync(DungeonService.ClientEvent, new ClientDungeonEvent { StrCmd = "OnPileChallengeEnterOrExit" });
+        _clock.AdvanceSeconds(3); // hits during the countdown are not measured
         var actor = await Service<GameLoop>().InvokeAsync(() => Task.FromResult(Service<World>().AllUnits()
             .OfType<MonsterUnit>().Single(m => m.InstanceId == challenge)));
         Assert.Equal(2, actor.Template.Race); Assert.Equal(1, actor.Template.Element);
@@ -161,7 +167,7 @@ public sealed partial class NewActivityTests
         Assert.False(actor.Dead);
         Assert.Equal(1, (await QuestProbe.DoneAsync(_app, "training", DummyChallengeQuest)).CompleteNum[0]);
         // Seed the qualification threshold independently of hit strength; the RPC still validates and settles the claim.
-        await OnLoop(() => { Session(bot).Training!.MaxDps = Math.Max(100, Session(bot).Training!.MaxDps); return Task.CompletedTask; });
+        await OnLoop(() => { Session(bot).Activities.Training!.MaxDps = Math.Max(100, Session(bot).Activities.Training!.MaxDps); return Task.CompletedTask; });
         long moneyBefore = Session(bot).Progress!.Currency.GetValueOrDefault(1);
         long Receipts()
         {
@@ -184,7 +190,7 @@ public sealed partial class NewActivityTests
         {
             await bot.SendGameAsync(84062, claim);
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.DoesNotContain(1L, Session(bot).Training!.ClaimedAwardIds);
+            Assert.DoesNotContain(1L, Session(bot).Activities.Training!.ClaimedAwardIds);
             Assert.Equal(moneyBefore, Session(bot).Progress!.Currency.GetValueOrDefault(1));
             Assert.Equal(receiptsBefore, Receipts());
         }
@@ -208,8 +214,8 @@ public sealed partial class NewActivityTests
         await bot.DisposeAsync();
         await WaitOffline("training");
         await using var again = await InWorld("Training", false);
-        Assert.Contains(1L, Session(again).Training!.ClaimedAwardIds);
-        Assert.True(Session(again).Training!.MaxDps >= 100);
+        Assert.Contains(1L, Session(again).Activities.Training!.ClaimedAwardIds);
+        Assert.True(Session(again).Activities.Training!.MaxDps >= 100);
         Assert.Equal(0, Session(again).InstanceId);
     }
 
@@ -272,6 +278,114 @@ public sealed partial class NewActivityTests
         Assert.True(Zeny(festival.BetAward(1)) > Zeny(festival.BetAward(1_000_000)));
     }
 
+    /// <summary>
+    /// A training attempt is the session's: entering a training room, or switching its mode, writes it as the session
+    /// arrives, on the room's loop (stage E1.5).
+    /// </summary>
+    [ClientDataFact]
+    public async Task ATrainingAttemptIsWrittenOnItsSessionsLoop()
+    {
+        _mapLoops = 2;
+        await _app.StopAsync(); await _app.DisposeAsync(); await InitializeAsync();
+        var bot = await InWorld("TrainLoop");
+        await Gm(bot, "!lvl 99");
+        await Next(bot, TrainingService.Sync, DBTrainingGroundInfoIncrement.Parser);
+        var shards = Service<LoopShards>();
+        await OnLoop(() => { shards.Reset(); return Task.CompletedTask; });
+        await bot.SendGameAsync(DungeonService.Enter, new EnterDungeonReq { SceneEntry = 2100009 });
+        Assert.Equal(0, (await Next(bot, DungeonService.Enter, EnterDungeonRsp.Parser)).Result);
+        await LoadPrivate(bot, 2100009);
+        var shardOfFirst = await Service<GameLoop>().InvokeAsync(() => Task.FromResult(shards.ShardOf(Session(bot))));
+        await bot.SendGameAsync(84061, new NullArg());
+        Assert.Equal(0, (await Next(bot, 84061, TrainingChallengeModeResp.Parser)).Result);
+        await LoadPrivate(bot, 2100011);
+        // Both moves change loops (field -> room, room -> room), or the test would not see the writes it guards.
+        var shardOfSecond = await Service<GameLoop>().InvokeAsync(() => Task.FromResult(shards.ShardOf(Session(bot))));
+        Assert.NotEqual(shardOfFirst, shardOfSecond);
+
+        var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(await Service<GameLoop>().InvokeAsync(() => Task.FromResult(shards.Snapshot(400))));
+        Assert.Equal(2, snapshot.GetProperty("mapLoops").GetInt32());
+        var origins = snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}").ToList();
+        // No hop of the attempt's own; the room's entry (its spawns on the room's loop under the role's key) counts its
+        // held hops for E2 (GameLoop.OnMapAsync).
+        Assert.DoesNotContain(origins, o => o.Contains("training/", StringComparison.Ordinal));
+    }
+
+    /// <summary>A schedule change (a new playbook) re-arms every player's activity deadline on the player's loop (stage E1.5).</summary>
+    [ClientDataFact]
+    public async Task AScheduleChangeArmsEachPlayersDeadlineOnTheirLoop()
+    {
+        _mapLoops = 2;
+        await _app.StopAsync(); await _app.DisposeAsync(); await InitializeAsync();
+        var bot = await InWorld("SchedLoop");
+        var shards = Service<LoopShards>();
+        await Eventually(() => Session(bot).Activities.ActivitiesReady);
+        await OnLoop(() =>
+        {
+            Assert.NotEqual(LoopShards.World, shards.ShardOf(Session(bot)));
+            shards.Reset();
+            return Task.CompletedTask;
+        });
+        var loop = Service<GameLoop>();
+        async Task<T> OnPlayersLoop<T>(Func<T> read)
+        {
+            T value = default!;
+            await loop.InvokeSharedAsync(() => loop.OnSessionAsync(Session(bot), _ => { value = read(); return Task.CompletedTask; }));
+            return value;
+        }
+        var armed = await OnPlayersLoop(() => Service<Deadlines>().ScheduledLease(Session(bot), "new-activity"));
+        // The direct (non-GM) switch, from off the loop: the schedules are re-armed by a posted pass.
+        Assert.StartsWith("Playbook", Service<SeasonService>().SetPlayBook(101));
+        // The pass goes through the world's queue to the player's loop (its own thread with Loops:Threads): work queued
+        // the same way after it runs after it.
+        await OnPlayersLoop(() => true);
+        await OnPlayersLoop(() => true);
+        var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(await Service<GameLoop>().InvokeAsync(() => Task.FromResult(shards.Snapshot(400))));
+        Assert.DoesNotContain(snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}"),
+            o => o.Contains("InvalidateAllSchedules", StringComparison.Ordinal));
+        // The posted pass armed the deadline again (due now: the deadline's own tick may have fired it since, which arms
+        // it once more, so the lease is what tells).
+        var lease = await OnPlayersLoop(() => Service<Deadlines>().ScheduledLease(Session(bot), "new-activity"));
+        Assert.NotNull(lease);
+        Assert.NotEqual(armed, lease);
+    }
+
+    /// <summary>
+    /// The festival's round is realm state (stage E1.5): a bet and an entry from a map's loop take its keys on the
+    /// world's loop, and the entry's scene change stays on the member's loop.
+    /// </summary>
+    [ClientDataFact]
+    public async Task AFestivalBetAndEntryFromAMapLoopAreTheWorldsRequests()
+    {
+        _mapLoops = 2;
+        await _app.StopAsync(); await _app.DisposeAsync(); await InitializeAsync();
+        var bot = await InWorld("FestLoop");
+        await Gm(bot, "!lvl 99");
+        _clock.SetLocal(2026, 10, 9, 18, 30, 10);
+        await OnLoop(() => Service<Ro3Emu.Server.Game.Ownership.OwnerRegistry>()
+            .RunRuntimeAsync("test/daily reconcile", () => Service<DailyActivityService>().ReconcileAsync(Session(bot))));
+        await OnLoop(() => Service<Ro3Emu.Server.Game.Ownership.OwnerRegistry>()
+            .RunRuntimeAsync("test/festival reconcile", () => Service<FestivalService>().ReconcileAsync()));
+        _clock.SetLocal(2026, 10, 9, 18, 32);
+        var shards = Service<LoopShards>();
+        await OnLoop(() => { shards.Reset(); return Task.CompletedTask; });
+
+        await bot.SendGameAsync(DailyActivityService.RingAccept, new CommonDailyActivityReq
+        {
+            ActivityId = FestivalService.ActivityId, RequestId = 751,
+            RainbowKoiBet = new RainbowKoiBetReq { TargetPlayerId = (long)bot.Self!.Uuid },
+        });
+        Assert.Equal(0, (await Next(bot, DailyActivityService.RingAccept, CommonDailyActivityRes.Parser, r => r.RequestId == 751)).Result);
+        await bot.SendGameAsync(DungeonService.Enter, new EnterDungeonReq { SceneEntry = FestivalService.Dungeon });
+        Assert.Equal(0, (await Next(bot, DungeonService.Enter, EnterDungeonRsp.Parser)).Result);
+        await LoadPrivate(bot, FestivalService.Dungeon);
+
+        var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(shards.Snapshot(400));
+        Assert.Equal(2, snapshot.GetProperty("mapLoops").GetInt32());
+        var origins = snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        Assert.DoesNotContain(origins, o => o.StartsWith("reserve-world M->W", StringComparison.Ordinal));
+    }
+
     [ClientDataFact]
     public async Task FestivalUsesAuthoredAnswerZonesAndPaysEachEntitlementOnce()
     {
@@ -309,12 +423,23 @@ public sealed partial class NewActivityTests
             await bot.SendGameAsync(DungeonService.Enter, new EnterDungeonReq { SceneEntry = FestivalService.Dungeon });
             Assert.Equal(0, (await Next(bot, DungeonService.Enter, EnterDungeonRsp.Parser)).Result);
             await LoadPrivate(bot, FestivalService.Dungeon);
-            int answer = (int)GameData.Int(Service<GameData>().Table("RainbowKoiQuestionConfig").Values
-                .OrderBy(r => GameData.Int(r, "_iID")).First(), "_iQuestionAnswer");
-            using var editor = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(RepoRoot(), "data", "sceneeditor", "sc_prontera_001_dg01_sceneeditor.json")));
+            FestivalService.Round SavedRound()
+            {
+                using var db = Service<AccountStore>().Open();
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = "SELECT state FROM festival_round ORDER BY cycle DESC LIMIT 1";
+                return System.Text.Json.JsonSerializer.Deserialize<FestivalService.Round>((byte[])cmd.ExecuteScalar()!)!;
+            }
+            // The questions are drawn at random per occurrence (LuckyMaxQuestionNum of them).
+            var round = SavedRound();
+            Assert.Equal(15, round.Questions.Length);
+            Assert.Equal(15, round.Questions.Distinct().Count());
+            int answer = (int)GameData.Int(Service<GameData>().Row("RainbowKoiQuestionConfig", round.Questions[0])!.Value, "_iQuestionAnswer");
+            using var editor = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(ClientData.RepoRoot, "data", "sceneeditor", "sc_prontera_001_dg01_sceneeditor.json")));
             var center = editor.RootElement.GetProperty("m_kRegins").GetProperty(answer == 1 ? "27" : "28").GetProperty("center");
             var answerPosition = new Vec3
-            { X = center.GetProperty("x").GetSingle(), Y = center.GetProperty("y").GetSingle(), Z = center.GetProperty("z").GetSingle() };
+            { X = center.GetProperty("x").GetSingle(), Y = center.GetProperty("y").GetSingle(), Z = center.GetProperty("z").GetSingle() + 4 };
+            // 4 m off the centre: inside the shapeType 1 circle (radius length 5.8), outside a 5.8 square.
             await bot.SendGameAsync(MsgId.Walk, new WalkReq { BStop = true, SpeedRate = 1, Pos = answerPosition });
             // Sending a frame only queues it. The direct ReconcileAsync call below can otherwise
             // overtake WalkAsync on the game loop and judge the old position at the answer deadline.
@@ -374,7 +499,17 @@ public sealed partial class NewActivityTests
             Task retry;
             try
             {
+                // A candidate alone answers every question: the right first answer keeps the quiz going, and the
+                // occurrence settles at its end with the candidate first.
                 _clock.AdvanceSeconds(30);
+                await ReconcileFestival();
+                var judged = SavedRound();
+                Assert.False(judged.Complete);
+                Assert.Equal([(long)answer], judged.Answers);
+                Assert.Contains(Ro3Emu.Server.Game.Ownership.ReservationKey.Role(roleId), Service<FestivalService>().RoundKeys());
+                // Bobo's verdict (ChatConfig 5409) reaches the candidate once the verdict is saved.
+                Assert.True(SpinWait.SpinUntil(() => Broadcasts(bot).Any(b => b.ChatId == 5409), TimeSpan.FromSeconds(5)));
+                _clock.AdvanceSeconds(checked((int)(judged.End - _clock.GetUtcNow().ToUnixTimeSeconds())));
                 completion = ReconcileFestival();
                 await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
                 Assert.Equal(before, Service<CharacterService>().CountOf(Session(bot), item.Entry));
@@ -393,6 +528,12 @@ public sealed partial class NewActivityTests
             await ReconcileFestival();
             Assert.Equal(before + item.Count + betItem.Count, Service<CharacterService>().CountOf(Session(bot), item.Entry));
             Assert.Equal(1, CountRows(completionCount, completionSource));
+            // The settled round stays loaded for days: its reconcile no longer reserves the players.
+            Assert.True(SavedRound().Complete);
+            Assert.DoesNotContain(Ro3Emu.Server.Game.Ownership.ReservationKey.Role(roleId), Service<FestivalService>().RoundKeys());
+            // 5412 names the winner to everyone online.
+            Assert.True(SpinWait.SpinUntil(() => Broadcasts(bot).Any(b => b.ChatId == 5412
+                && b.ParamList[1].Params.Single() == Session(bot).Role!.Name), TimeSpan.FromSeconds(5)));
             using (var db = Service<AccountStore>().Open())
             using (var cmd = db.CreateCommand())
             {
@@ -432,6 +573,9 @@ public sealed partial class NewActivityTests
         var reply = await Next(bot, 2002, PayResultResp.Parser);
         Assert.Equal(ErrorCodes.ShopGiftOrderMissing, reply.Result); Assert.Equal("client-forged", reply.OrderId);
     }
+
+    private static IEnumerable<SystemBoardCastMsgNtf> Broadcasts(BotClient bot) =>
+        bot.Inbox.Snapshot().Where(e => e.IsGame(1022)).Select(e => SystemBoardCastMsgNtf.Parser.ParseFrom(e.Body));
 
     private async Task WaitOffline(string account)
     {

@@ -18,7 +18,7 @@ public sealed class RoleHandover(GameLoop loop, OwnerRegistry owners, RoleStore 
     internal Action<GameSession>? Beginning { get; set; }
 
     /// <summary>Configured after construction to keep the ownership registry independent of game services. The keys
-    /// are what the cleanup writes (C/D 15: the role's own keys plus the shared state its exit publishes, not Realm).</summary>
+    /// are what the cleanup writes (the role's own keys plus the shared state its exit publishes, not Realm).</summary>
     public void Configure(Func<GameSession, Task> cleanup, Func<GameSession, ReservationKey[]> keys)
     {
         _cleanup = cleanup ?? throw new ArgumentNullException(nameof(cleanup));
@@ -28,6 +28,12 @@ public sealed class RoleHandover(GameLoop loop, OwnerRegistry owners, RoleStore 
     public Task Begin(GameSession session)
     {
         owners.AssertLoop();
+        // Stage E1.4: the handover runs on the loop of the role's map whichever loop asks (a disconnect or a grace expiry
+        // on the world's), and stays there while its cleanup takes the session off the map. The loop is taken before the
+        // role leaves Loading below (a cancelled role select stays the world's, even while its first scene is being
+        // prepared on the map's loop: the select unwinds on the world's).
+        int? shard = session.Owner?.State == RoleOwnerState.Loading ? LoopShards.World : loop.Shards?.ShardOf(session);
+        using var onSession = loop.EnterSession(session);
         Beginning?.Invoke(session);
         session.CancelPendingCharacterIntents();
         deadlines.Detach(session);
@@ -37,16 +43,32 @@ public sealed class RoleHandover(GameLoop loop, OwnerRegistry owners, RoleStore 
             return Task.CompletedTask;
         if (owner.Detaching is { } existing) return existing;
         lease.Cancelled = true;
-        owners.BeginQuiescing(owner, lease);
-        owners.HandoverCount++;
+        // Before the owner stops admitting: an operation of another loop that finds no handover to wait for (a letter's
+        // delivery) was then admitted before it, and still finishes.
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         owner.Detaching = completion.Task;
-        // Fresh loop permit: the caller may still own Realm and must release it before awaiting this task.
-        loop.TrackDetached("role handover", async () =>
+        try { owners.BeginQuiescing(owner, lease); }
+        catch
+        {
+            owner.Detaching = null; // no handover began: whoever saw it goes on
+            completion.TrySetResult();
+            throw;
+        }
+        owners.CountHandover();
+        session.HandoverShard = shard;
+        loop.Shards?.HandingOver(owner.RoleId, shard);
+        // Fresh loop permit: the caller may still own Realm and must release it before awaiting this task. Admitted,
+        // the cleanup may start later on the pinned loop (a hop), so only a refusal unpins here.
+        bool admitted = loop.TrackDetachedOn(session, "role handover", async () =>
         {
             try { await FinishAsync(session, owner, lease); completion.TrySetResult(); }
             catch (Exception e) { completion.TrySetException(e); }
         });
+        if (!admitted)
+        {
+            session.HandoverShard = null; // a stopped loop refused it: FinishAsync will not clear the pin
+            loop.Shards?.HandingOver(owner.RoleId, null);
+        }
         return completion.Task;
     }
 
@@ -80,14 +102,11 @@ public sealed class RoleHandover(GameLoop loop, OwnerRegistry owners, RoleStore 
 
     private async Task FinishAsync(GameSession session, RoleOwner owner, AttachmentLease lease)
     {
+        bool unpinned = false;
         try
         {
             PhaseForTest?.Invoke("Quiescing", session);
-            while (owner.Operations.Count != 0)
-            {
-                var changed = owner.OperationsChanged.Task;
-                await changed;
-            }
+            while (owner.OperationsPending() is { } changed) await changed;
             PhaseForTest?.Invoke("BeforeCleanup", session);
             if (BeforeCleanupForTest is { } beforeCleanup) await beforeCleanup(session);
             using (var scope = await EnterCleanupAsync(session))
@@ -99,14 +118,24 @@ public sealed class RoleHandover(GameLoop loop, OwnerRegistry owners, RoleStore 
                 await _cleanup(session);
             }
             PhaseForTest?.Invoke("BeforeFence", session);
-            var durable = await ReadFenceAsync(owner.RoleId);
-            if (durable.Deleted || durable.Epoch != owner.LifecycleEpoch ||
-                owner.Revisions.Any(part => durable.Revision(part.Key) < part.Value))
-                throw new InvalidOperationException($"Role {owner.RoleId} handover revision fence failed.");
-            owner.Revisions = durable.Parts;
+            // Field kills only in memory would pass the revision fence unseen (they move no revision): cleanup writes them.
+            if (session.FieldGains is { Dirty: true, Abandoned: false } && session.FieldGains.RoleId == owner.RoleId)
+                throw new InvalidOperationException($"Role {owner.RoleId} left with field kills not written.");
+            // A bot wrote nothing since its login: no durable fence to read (one read per bot at a stop adds up).
+            if (!session.IsBot)
+            {
+                var durable = await ReadFenceAsync(owner.RoleId);
+                if (durable.Deleted || durable.Epoch != owner.LifecycleEpoch ||
+                    owner.Revisions.Any(part => durable.Revision(part.Key) < part.Value))
+                    throw new InvalidOperationException($"Role {owner.RoleId} handover revision fence failed.");
+                owner.Revisions = durable.Parts;
+            }
             if (!ReferenceEquals(owner.Attachment, lease))
                 throw new InvalidOperationException("Role attachment changed before its handover fence.");
             owner.Attachment = null;
+            // The pin ends before the role is free: once Detaching is null a new handover of the role may pin it.
+            loop.Shards?.HandingOver(owner.RoleId, null);
+            unpinned = true;
             owner.State = RoleOwnerState.Detached;
             owner.Detaching = null;
             if (ReferenceEquals(session.Attachment, lease))
@@ -122,6 +151,11 @@ public sealed class RoleHandover(GameLoop loop, OwnerRegistry owners, RoleStore 
             owner.State = RoleOwnerState.RecoveryRequired;
             log.LogError(e, "Role {Role} handover failed; attachment retained for recovery", owner.RoleId);
             throw;
+        }
+        finally
+        {
+            session.HandoverShard = null;
+            if (!unpinned) loop.Shards?.HandingOver(owner.RoleId, null);
         }
     }
 }

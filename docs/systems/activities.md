@@ -7,7 +7,7 @@ This implementation covers the 47 `NewActivityConfig` rows whose `_kMultiverseAr
 | 102 | Season preparation donation/global milestones, 82960-82962, 5013 |
 | 103, 104 | Level and function-preview awards, 82976 plus legacy 83200/83201, 5013 |
 | 105 | Fragment requests, gift transfer, craft and progress, 82963-82967/82976 |
-| 106 | Treasure map consumption, authored hunt point, NPC interaction and actual encounter settlement, 5064/83251 |
+| 106 | Treasure map hunt point (any map, with the trip there), map spent on the dig, NPC interaction and actual encounter settlement, 5064/83251 |
 | 107, 108-110, 115, 116 | Configured season/racing/emblem/guild schedule and navigation projections; leaderboard participation remains owned by its gameplay source |
 | 111 | Persistent world-exploration nodes and piece consumption, 5042/83450/82976 |
 | 112 | Journey act/node/event graph and authored boss dungeons 8100002/4/5/6/7 |
@@ -44,13 +44,17 @@ Two clock rules are directly evidenced rather than inferred: `LC_InteractConditi
 
 ## Festival Invitation
 
-`DailyActivityConfig[3301]`, function 5901 and `TimeLimitConfig[1083]` define the Candidate/Ready/Answer phases. The map is `DungeonConfig[1010002]`, gameplay 32, with the real true/false regions 27/28 in `sc_prontera_001_dg01_sceneeditor.json`. `RainbowKoiQuestionConfig._iQuestionAnswer` determines the correct region. `LC_DunGeon_RainbowKoi`, `LC_RainbowKoiHelper`, the 43504 bet oneof, and dungeon variables 1102-1111 define presentation.
+`DailyActivityConfig[3301]`, function 5901 and `TimeLimitConfig[1083]` define the Candidate/Ready/Answer phases. The map is `DungeonConfig[1010002]`, gameplay 32, with the real true/false regions 27/28 in `sc_prontera_001_dg01_sceneeditor.json`. The circles on the floor are the Trap NPCs 101000 (true) and 101002 (false), `NPCType` 4 with subtype 24 RainbowKoiCount: the server shows them at the centres of the count regions 25/26 (the same geometry as 27/28) on the first entry after the room is created, and the count widgets read variables 1101/1109 `[npcUid, players standing, cap]` (`UI_Sys_ActivityEvening_RainbowKoiCountWidgetCtrl`). The red circles 101001/101003 are not used; the cap is `DungeonConfig._iRoleCntLimit` **(inferred)**. Variable 1104 (the question number) is 0 until the first question opens. `RainbowKoiQuestionConfig._iQuestionAnswer` determines the correct region. `LC_DunGeon_RainbowKoi`, `LC_RainbowKoiHelper`, the 43504 bet oneof, and dungeon variables 1102-1111 define presentation.
 
-Candidate selection from eligible connected roles in stable role-ID order, up to the configured map capacity; the first 15 configured questions; 30 seconds to answer and 5 seconds to reveal; tied elimination ranks; and automatic reward delivery are **(inferred)**. The server samples the participant's actual loaded-room position at the deadline. A successful bet receives, once, the `KoiBetRewardConfig` tier that holds the number of successful bets (the bet panel lists "${1}~ ${2} players placed the correct bet" per tier, the fewer the richer: 20000 Zeny for 1-5 down to 2000 for 2501 and more); that the count is of bettors and not of candidates is **(inferred)**, and `PublicParamConfig.LuckyAwardPreview` (the face-photo panel's preview) is paid only when no tier matches. `RainbowKoiRewardConfig` selects the placement award. The round and reward ledger are durable; each entitlement is marked claimed in its inventory transaction. Pending committed entitlements are delivered on login. An unfinished round after a restart only counts participants actually present in the recreated room, and the preceding occurrence is settled before a later occurrence is selected **(inferred)**.
+Each occurrence draws `PublicParamConfig.LuckyMaxQuestionNum` (15) questions at random from `RainbowKoiQuestionConfig` (the order is not in the client and is **(inferred)**). After each reveal every candidate gets ChatConfig 5409 (correct) or 5410 (wrong), and at the end everyone online gets 5412 with the winner's name, or 5413 when nobody is left, over 1022 `SystemBoardCastMsgNtf`. The round ends when nobody is left, when one candidate is left of several who entered, or after the last question; a candidate who entered alone answers every question, and with several first places 5412 names the lowest role id **(inferred)**. Candidate selection from eligible connected roles in stable role-ID order, up to the configured map capacity; 30 seconds to answer and 5 seconds to reveal; tied elimination ranks; and automatic reward delivery are **(inferred)**. The server samples the participant's actual loaded-room position at the deadline. A successful bet receives, once, the `KoiBetRewardConfig` tier that holds the number of successful bets (the bet panel lists "${1}~ ${2} players placed the correct bet" per tier, the fewer the richer: 20000 Zeny for 1-5 down to 2000 for 2501 and more); that the count is of bettors and not of candidates is **(inferred)**, and `PublicParamConfig.LuckyAwardPreview` (the face-photo panel's preview) is paid only when no tier matches. `RainbowKoiRewardConfig` selects the placement award. The round and reward ledger are durable; each entitlement is marked claimed in its inventory transaction. Pending committed entitlements are delivered on login. An unfinished round after a restart only counts participants actually present in the recreated room, and the preceding occurrence is settled before a later occurrence is selected **(inferred)**.
 
 ## Training
 
-Activity 119 admits maps 2100009/2100010 (practice) and 2100011 (challenge). The actual NPC templates are 3500000/3500001 at the authored editor points. `LC_DAL_Piling.StartChallenge` sends 30106 `OnPileChallengeStart`; the challenge starts on this event, not on a client damage total. The timer is `PublicParamConfig.TrainingChallengeTimeLimit` and dungeon variable `CTrainFinishTime` (3500000) is milliseconds. `OnPileChallengeEnterOrExit` is idempotently acknowledged: the client sends it in response to timer/result changes, so it cannot toggle maps or restart the timer.
+Activity 119 admits maps 2100009/2100010 (practice) and 2100011 (challenge). The actual NPC templates are 3500000/3500001 at the authored editor points. `LC_DAL_Piling.StartChallenge` sends 30106 `OnPileChallengeStart`; the challenge starts on this event, not on a client damage total. The timer is `PublicParamConfig.TrainingChallengeTimeLimit` and dungeon variable `CTrainFinishTime` (3500000) is milliseconds. `OnPileChallengeEnterOrExit` is idempotently acknowledged: the client sends it in response to timer/result changes, so it cannot toggle maps or restart the timer. The count opens 3 s after the start **(inferred length)**: the start
+snapshot carries dungeon vars 302 `CCountdownEffectParamList` {3000, 50074 "Battle Begins" (`UIWordsDefine.StartWarStr`)}
+and 301 `CCountdownEffectTimestamp` (the count's start), which `LC_DunGeon_Actions.UpdateCountdownEffectParam` turns
+into `UI_Sys_GVE_BattleBeginsPanel`'s "3, 2, 1". `CTrainFinishTime` is that start plus the time limit, and only hits
+between the two count, as the client's own DPS count (`LC_System_Piling`, finish time - 60 s) does.
 
 Keeping the configured recovery-buff dummy alive, preventing retaliation, and computing DPS as authoritative total damage divided by the full configured duration are **(inferred)**. Practice attributes cannot modify the challenge template. Reset cancels an attempt without qualifying it. The best score and `TrainingAimAwardConfig` claims persist; class eligibility follows the client `Lua_CFG_JobConfig.GetRootJob` parent walk to the child of novice1000. Duplicate claims and insufficient DPS are refused. Reconnect follows the existing private-room return policy and retains best score/claimed awards.
 
@@ -88,6 +92,25 @@ minutes and the Rift rounds run from the occurrence's start instead of 20:00 and
 balance (5062 `useNumber` shows 0); MVP awards ignore and do not count the daily First/Last/Team/Join caps (and nobody's
 team score decays for being capped); the Commendation Vault pays its extra award past the daily count and the weekly item
 caps without spending them; Dodo's Request keeps `remainRingCount` 1, so a new chain can be accepted after the last one ends.
+
+### Weekly client data
+
+The Genesis client (release 140104, 2026-12) ships weekly To-Do data, and the server follows the tables when they are:
+
+- Activity points: every `DailyActivityConfig` row with `_iPerTaskPoint` resets on 105 (Monday 05:00), so Activity
+  (item 5) and the type-7 boxes (7011-7015, `_iScore` 140-700) run for the week (`DailyActivityService.WeeklyData`).
+  `WeeklyActivity` then multiplies nothing: the scores are already the week's.
+- Dodo's Request: `PublicParamConfig` `DodoBankCap` saves the unused requests. Each daily reset adds one per game day
+  up to the cap, an accepted chain spends one, and the dialog shows "Saved requests x/cap" from `remainRingCount`.
+  A running chain survives the daily reset. (inferred) A new bank starts with one request.
+- Bonus Time: the bank's cap is `OnHookPointsLimit` (seconds, 840 minutes), the client's "save up to 840 minutes".
+- MVP rewards: `MvpJoinBankCap` and `MvpSideBankCap` turn the daily counts (43011) into banks. Each game day adds the
+  daily count (participation 5, team, first strike and final blow 3) up to 70 for participation and 42 for the rest,
+  and a reward spends one. 43011 and the 43014 result carry `join_remain`, `team_remain`, `first_remain`,
+  `last_remain` and `mvp_bank_initialized`, without which the client leaves the attempts blank
+  (`NaWeeklyDisplay.MvpBanks`). (inferred) A new bank starts with what is left of today's counts.
+
+Data without these fields keeps the daily behaviour above.
 
 Not covered: the To-Do's own completion counts (`_iCount`, the liveness points), the Guild Caravan's five daily rounds,
 AFK time, Life Skill energy, shop purchase limits, function unlocks by level or server day (`OpenContent` handles those),

@@ -18,6 +18,12 @@ public sealed class LoadTestRunnerTests
         Assert.Equal(200, options.TargetBots);
     }
     [Fact]
+    public void HttpCallsWaitAMinuteUnlessToldOtherwise()
+    {
+        Assert.Equal(60, RunnerOptions.Parse(["--scenario", "S4", "--server-local"]).HttpTimeoutSeconds);
+        Assert.Equal(90, RunnerOptions.Parse(["--scenario", "S4", "--server-local", "--http-timeout-seconds", "90"]).HttpTimeoutSeconds);
+    }
+    [Fact]
     public void Offered_attempts_always_have_one_terminal_outcome()
     {
         var tally = new ActionTally();
@@ -146,6 +152,48 @@ public sealed class LoadTestRunnerTests
     }
 
     [Fact]
+    public void CadenceIsPerLaneAndDoesNotHideAStalledMap()
+    {
+        var before = JsonNode.Parse("""{"elapsedSeconds":10,"loop":{"ticks":40,"lanes":{"0":{"tickDurationMs":{"count":40}}}}}""")!;
+        var after = JsonNode.Parse("""{"elapsedSeconds":20,"loop":{"ticks":440,"lanes":{"0":{"tickDurationMs":{"count":240}},"1":{"tickDurationMs":{"count":200}}}}}""")!;
+        var pair = new MetricsPair(before, after);
+        Assert.Equal((20d, 20d, false), pair.TickRates());
+        after["loop"]!["lanes"]!["1"]!["tickDurationMs"]!["count"] = 185d;
+        after["loop"]!["ticks"] = 425d;
+        Assert.Equal((18.5, 20d, false), pair.TickRates());
+        var legacy = JsonNode.Parse("""{"elapsedSeconds":20,"loop":{"ticks":440,"lanes":{"0":{},"1":{}}}}""")!;
+        Assert.Equal((20d, 20d, true), new MetricsPair(before, legacy).TickRates());
+        var single = JsonNode.Parse("""{"elapsedSeconds":20,"loop":{"ticks":240}}""")!;
+        Assert.Equal((20d, 20d, false), new MetricsPair(before, single).TickRates());
+    }
+
+    /// <summary>With Loops:Threads the busy gate holds per lane: four lanes at 40% each pass (160% summed), and the
+    /// lanes' busy times are diffed over the run like every other counter.</summary>
+    [Fact]
+    public void TheBusyGateTakesTheBusiestLaneAndLanesAreDiffed()
+    {
+        static JsonNode Loop(double busy, double lane)
+        {
+            var lanes = new JsonObject();
+            for (int i = 0; i < 4; i++) lanes[i.ToString(System.Globalization.CultureInfo.InvariantCulture)] = new JsonObject { ["busyMs"] = lane };
+            return new JsonObject
+            {
+                ["epoch"] = "one", ["elapsedSeconds"] = busy == 0 ? 1.0 : 11.0,
+                ["loop"] = new JsonObject { ["busyMs"] = busy, ["lanes"] = lanes },
+            };
+        }
+        var report = new RunReport { Scenario = "S10", RequestedBots = 11, TargetBots = 11, RequestedSeconds = 10, StartedUtc = DateTimeOffset.UtcNow };
+        report.ServerBefore = Loop(0, 0);
+        report.ServerAfter = Loop(16_000, 4_000);
+        var busy = TargetEvaluation.Evaluate(report).Single(x => x.Metric == "busy ratio");
+        Assert.NotEqual("FAIL", busy.Status);
+        Assert.Contains("busiest lane 40", busy.Detail, StringComparison.Ordinal);
+        Assert.Equal(4_000, new MetricsPair(report.ServerBefore!, report.ServerAfter!).StructuredDelta()["loop"]!["lanes"]!["2"]!["busyMs"]!.GetValue<decimal>());
+        report.ServerAfter = Loop(16_000, 7_000);
+        Assert.Equal("FAIL", TargetEvaluation.Evaluate(report).Single(x => x.Metric == "busy ratio").Status);
+    }
+
+    [Fact]
     public void Fixed_latency_does_not_clip_long_timeouts()
     {
         var latency = new FixedLatency();
@@ -175,7 +223,7 @@ public sealed class LoadTestRunnerTests
         report.ServerBefore = JsonNode.Parse("""{"epoch":"one","elapsedSeconds":1,"loop":{"ticks":0,"overruns":0,"busyMs":0},"database":{"loopStatements":0},"errors":{"exceptions":0},"wire":{"bytesOut":0}}""");
         report.ServerAfter = JsonNode.Parse("""{"epoch":"one","elapsedSeconds":31,"loop":{"ticks":600,"overruns":0,"busyMs":0},"database":{"loopStatements":0},"errors":{"exceptions":0},"wire":{"bytesOut":0}}""");
         var rows = TargetEvaluation.Evaluate(report);
-        Assert.Equal(19, rows.Count);
+        Assert.Equal(21, rows.Count);
         Assert.DoesNotContain(rows, x => x.Status == "PASS");
     }
 }

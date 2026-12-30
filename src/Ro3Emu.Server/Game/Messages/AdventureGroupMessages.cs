@@ -1,56 +1,39 @@
-#pragma warning disable CS1998 // arms that only send or return keep the uniform async shape
 using Romsg;
+using Ro3Emu.Server.Game.Messaging;
 
 namespace Ro3Emu.Server.Game;
 
 /// <summary>
-/// Adventure Group 34000-34023 (AdventureGroupService). They keep the dispatcher's default Realm reservation
-/// (MessageRoutes.Admit): an operation changes several roles' groups, quests and instance at once.
+/// Adventure Group 34000-34023 (AdventureGroupService). The group requests are economic: the handler reserves the
+/// sender, the roles and groups the request names (AdventureGroupService.Ownership). The ritual start (34006, 34014)
+/// keeps the default Realm reservation: it forms a party, opens a room and starts the members' quests. 34019 moves
+/// only the sender (SceneLeaveAdmission). The read-only queries take the sender's role admission.
 /// </summary>
-public sealed class AdventureGroupMessages(AdventureGroupService adventureGroups) : Messaging.IMessageModule
+public sealed class AdventureGroupMessages(AdventureGroupService adventureGroups) : IMessageModule
 {
-    public void Map(Messaging.MessageRoutes routes)
+    public void Map(MessageRoutes routes)
     {
         const string owner = "advguild";
-        routes.Map(AdventureGroupService.Create, owner, async (session, msgId, body) =>
-            await adventureGroups.CreateAsync(session, CreateAdventureGroupReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.Delete, owner, async (session, msgId, body) =>
-            await adventureGroups.DeleteAsync(session));
-        routes.Map(AdventureGroupService.HelperList, owner, async (session, msgId, body) =>
-            await adventureGroups.HelperListAsync(session, PullHelperAdventureGroupListReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.HelperApplicants, owner, async (session, msgId, body) =>
-            await adventureGroups.HelperApplicantsAsync(session, PullHelperAdventureGroupApplyerReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.HelperOpe, owner, async (session, msgId, body) =>
-            await adventureGroups.HelperOpeAsync(session, HelperAdventureGroupApplyerOpeReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.StartBrothers, owner, async (session, msgId, body) =>
-            await adventureGroups.StartBrothersAsync(session));
-        routes.Map(AdventureGroupService.Edit, owner, async (session, msgId, body) =>
-            await adventureGroups.EditAsync(session, AdventureGroupEditReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.NormalList, owner, async (session, msgId, body) =>
-            await adventureGroups.NormalListAsync(session, PullAdventureGroupReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.NormalOpe, owner, async (session, msgId, body) =>
-            await adventureGroups.NormalOpeAsync(session, NormalAdventureGroupOpeReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.MemberData, owner, async (session, msgId, body) =>
-            await adventureGroups.MemberDataAsync(session));
-        routes.Map(AdventureGroupService.CheckBrothers, owner, async (session, msgId, body) =>
-            await adventureGroups.CheckBrothersAsync(session));
-        routes.Map(AdventureGroupService.EnterRitual, owner, async (session, msgId, body) =>
-            await adventureGroups.EnterRitualAsync(session));
-        routes.Map(AdventureGroupService.SelectSapling, owner, async (session, msgId, body) =>
-            await adventureGroups.SelectSaplingAsync(session, SelectSaplingReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.Declare, owner, async (session, msgId, body) =>
-            await adventureGroups.DeclareAsync(session, AdventureGroupDeclarationReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.Convene, owner, async (session, msgId, body) =>
-            await adventureGroups.ConveneAsync(session));
-        routes.Map(AdventureGroupService.ConfirmConvene, owner, async (session, msgId, body) =>
-            await adventureGroups.ConfirmConveneAsync(session, AdventureGroupConfirmConveneReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.Commemorate, owner, async (session, msgId, body) =>
-            await adventureGroups.CommemorateAsync(session));
-        routes.Map(AdventureGroupService.Water, owner, async (session, msgId, body) =>
-            await adventureGroups.WaterAsync(session, WateringSaplingReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.SaplingData, owner, async (session, msgId, body) =>
-            await adventureGroups.SaplingDataAsync(session, GetSaplingDataReq.Parser.ParseFrom(body.Span)));
-        routes.Map(AdventureGroupService.Detail, owner, async (session, msgId, body) =>
-            await adventureGroups.DetailAsync(session, GetAdventureGroupDetailDataReq.Parser.ParseFrom(body.Span)));
+        routes.Map<CreateAdventureGroupReq>(AdventureGroupService.Create, owner, RouteAdmission.Economic, adventureGroups.CreateAsync);
+        routes.Map(AdventureGroupService.Delete, owner, RouteAdmission.Economic, adventureGroups.DeleteAsync);
+        routes.Map<PullHelperAdventureGroupListReq>(AdventureGroupService.HelperList, owner, RouteAdmission.Role, adventureGroups.HelperListAsync);
+        routes.Map<PullHelperAdventureGroupApplyerReq>(AdventureGroupService.HelperApplicants, owner, RouteAdmission.Role, adventureGroups.HelperApplicantsAsync);
+        routes.Map<HelperAdventureGroupApplyerOpeReq>(AdventureGroupService.HelperOpe, owner, RouteAdmission.Economic, adventureGroups.HelperOpeAsync);
+        routes.Map(AdventureGroupService.StartBrothers, owner, RouteAdmission.Default, adventureGroups.StartBrothersAsync);
+        routes.Map<AdventureGroupEditReq>(AdventureGroupService.Edit, owner, RouteAdmission.Economic, adventureGroups.EditAsync);
+        routes.Map<PullAdventureGroupReq>(AdventureGroupService.NormalList, owner, RouteAdmission.Role, adventureGroups.NormalListAsync);
+        routes.Map<NormalAdventureGroupOpeReq>(AdventureGroupService.NormalOpe, owner, RouteAdmission.Economic, adventureGroups.NormalOpeAsync);
+        routes.Map(AdventureGroupService.MemberData, owner, RouteAdmission.Role, adventureGroups.MemberDataAsync);
+        routes.Map(AdventureGroupService.CheckBrothers, owner, RouteAdmission.Role, adventureGroups.CheckBrothersAsync);
+        routes.Map(AdventureGroupService.EnterRitual, owner, RouteAdmission.Default, adventureGroups.EnterRitualAsync);
+        routes.Map<SelectSaplingReq>(AdventureGroupService.SelectSapling, owner, RouteAdmission.Economic, adventureGroups.SelectSaplingAsync);
+        routes.Map<AdventureGroupDeclarationReq>(AdventureGroupService.Declare, owner, RouteAdmission.Economic, adventureGroups.DeclareAsync);
+        routes.Map(AdventureGroupService.Convene, owner, RouteAdmission.Economic, adventureGroups.ConveneAsync);
+        routes.Map<AdventureGroupConfirmConveneReq>(AdventureGroupService.ConfirmConvene, owner, RouteAdmission.Economic,
+            (session, req) => SceneLeaveAdmission.RunAsync(session, "dispatcher/34019", () => adventureGroups.ConfirmConveneAsync(session, req)));
+        routes.Map(AdventureGroupService.Commemorate, owner, RouteAdmission.Role, adventureGroups.CommemorateAsync);
+        routes.Map<WateringSaplingReq>(AdventureGroupService.Water, owner, RouteAdmission.Economic, adventureGroups.WaterAsync);
+        routes.Map<GetSaplingDataReq>(AdventureGroupService.SaplingData, owner, RouteAdmission.Role, adventureGroups.SaplingDataAsync);
+        routes.Map<GetAdventureGroupDetailDataReq>(AdventureGroupService.Detail, owner, RouteAdmission.Role, adventureGroups.DetailAsync);
     }
 }

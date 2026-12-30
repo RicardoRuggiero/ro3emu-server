@@ -14,13 +14,15 @@ public sealed class OwnerScopeTests : IAsyncLifetime
     {
         public ConcurrentQueue<Exception> Exceptions { get; } = new();
         public ConcurrentQueue<string> Warnings { get; } = new();
+        public ConcurrentQueue<string> Debugs { get; } = new();
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel level) => level >= LogLevel.Warning;
+        public bool IsEnabled(LogLevel level) => true;
         public void Log<TState>(LogLevel level, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
             if (level >= LogLevel.Error) Exceptions.Enqueue(exception ?? new InvalidOperationException(formatter(state, exception)));
             else if (level == LogLevel.Warning) Warnings.Enqueue(formatter(state, exception));
+            else if (level == LogLevel.Debug) Debugs.Enqueue(formatter(state, exception));
         }
     }
 
@@ -34,6 +36,38 @@ public sealed class OwnerScopeTests : IAsyncLifetime
 
     public OwnerScopeTests() => _loop = new(_errors);
 
+    [Fact]
+    public async Task ADetachedWorksCancellationIsNotLoggedAsAFailure()
+    {
+        await _loop.InvokeAsync(() =>
+        {
+            _loop.TrackDetached("regeneration of a role going out", async () =>
+            {
+                await Task.Yield();
+                throw new RoleNotAdmittingException("Role 1 is not admitting new mutations.");
+            });
+            return Task.CompletedTask;
+        });
+        for (int turn = 0; turn < 500 && !_errors.Debugs.Any(m => m.Contains("was cancelled", StringComparison.Ordinal)) && _errors.Exceptions.IsEmpty; turn++)
+            await _loop.InvokeAsync(() => Task.CompletedTask);
+        Assert.Empty(_errors.Exceptions);
+        Assert.Contains(_errors.Debugs, m => m.Contains("regeneration of a role going out was cancelled", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task LoopWorkThatARoleGoingOutRefusesIsNotLoggedAsAFailure()
+    {
+        _loop.Post(async () =>
+        {
+            await Task.Yield();
+            throw new RoleNotAdmittingException("Role 1 is not admitting new mutations.");
+        });
+        for (int turn = 0; turn < 500 && !_errors.Debugs.Any(m => m.Contains("role is going out", StringComparison.Ordinal)) && _errors.Exceptions.IsEmpty; turn++)
+            await _loop.InvokeAsync(() => Task.CompletedTask);
+        Assert.Empty(_errors.Exceptions);
+        Assert.Contains(_errors.Debugs, m => m.Contains("role is going out", StringComparison.Ordinal));
+    }
+
     public Task InitializeAsync()
     {
         _accounts = new(Options.Create(new ServerOptions { DataDir = _directory }), loop: _loop);
@@ -45,6 +79,25 @@ public sealed class OwnerScopeTests : IAsyncLifetime
     {
         await _loop.StopAsync(default); _loop.Dispose(); _accounts.Dispose();
         Directory.Delete(_directory, recursive: true);
+    }
+
+    /// <summary>A scope entered under a world request's batch captures its own sends for that batch (OwnerNotices
+    /// CaptureNested): nothing it sets off goes out from the world's loop. A scope without the realm too.</summary>
+    [Fact]
+    public async Task AScopeUnderAWorldRequestCapturesItsSendsForTheRequest()
+    {
+        bool captured = await _loop.InvokeAsync(async () =>
+        {
+            bool nested = false;
+            await _owners.RunRuntimeAsync("request", async () =>
+            {
+                using var batch = new OwnerNotices(_owners.Current!) { CaptureNested = true };
+                using var scope = await _owners.EnterAsync("nested", ReservationKey.Role(101));
+                nested = _owners.Current?.Notices is { CaptureNested: true } notices && !ReferenceEquals(notices, batch);
+            });
+            return nested;
+        });
+        Assert.True(captured);
     }
 
     [Theory]
@@ -362,6 +415,7 @@ public sealed class OwnerScopeTests : IAsyncLifetime
     {
         private int _calls;
         public string Name => "LoginService";
+        public Ro3Emu.Server.Micro.MicroAdmission Admission => Ro3Emu.Server.Micro.MicroAdmission.Account;
         public async ValueTask<object?> InvokeAsync(Ro3Emu.Server.Micro.MicroSession session, string method, object? args)
         {
             if (Interlocked.Increment(ref _calls) == 1) { firstEntered.SetResult(); await release; }
@@ -425,6 +479,68 @@ public sealed class OwnerScopeTests : IAsyncLifetime
         reservations.Abandon(6);
         await woken.WaitAsync(TimeSpan.FromSeconds(1));
         Assert.True(reservations.TryReserve(7, [shared]));
+    }
+
+    /// <summary>A coordinator clock that moves only when told to.</summary>
+    private sealed class StepClock : TimeProvider
+    {
+        private long _ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _ticks;
+        public void Advance(TimeSpan by) => _ticks += by.Ticks;
+    }
+
+    [Fact]
+    public void ARealmRequestThatWaitedHoldsYoungerRequestsBackUntilItGetsIn()
+    {
+        // A live realm of 80 players: role work kept arriving, so a realm request (Revive) waited up to 174 s for a
+        // moment when nothing at all was held.
+        var clock = new StepClock();
+        var reservations = new ReservationCoordinator(clock);
+        Assert.True(reservations.TryReserve(1, [ReservationKey.Role(1)]));
+        Assert.False(reservations.TryReserve(2, [ReservationKey.Realm]));
+        // Overlapping role work keeps it out while it is young...
+        Assert.True(reservations.TryReserve(3, [ReservationKey.Role(2)]));
+        reservations.Release(1);
+        Assert.False(reservations.TryReserve(2, [ReservationKey.Realm]));
+        // ...but once it has waited, younger keyed requests queue behind it and the holders drain.
+        clock.Advance(ReservationCoordinator.RealmPriorityAfter);
+        Assert.False(reservations.TryReserve(4, [ReservationKey.Role(5)]));
+        Assert.Equal(1, reservations.RealmHoldBacks);
+        Assert.True(reservations.TryReserve(5, [])); // keyless runtime work is never held back
+        reservations.Release(5);
+        reservations.Release(3);
+        Assert.True(reservations.TryReserve(2, [ReservationKey.Realm]));
+        Assert.Equal(0, reservations.RealmWaiting);
+        Assert.False(reservations.TryReserve(4, [ReservationKey.Role(5)])); // now behind the realm's own hold
+        reservations.Release(2);
+        Assert.True(reservations.TryReserve(4, [ReservationKey.Role(5)]));
+    }
+
+    [Fact]
+    public async Task TheRealmPriorityStandsAsideWhenNothingIsReleasedOrTheRealmRequestGivesUp()
+    {
+        var clock = new StepClock();
+        var reservations = new ReservationCoordinator(clock);
+        // A holder that never releases (it awaits younger work): after StallGrace the younger request gets in.
+        Assert.True(reservations.TryReserve(1, [ReservationKey.Role(1)]));
+        Assert.False(reservations.TryReserve(2, [ReservationKey.Realm]));
+        clock.Advance(ReservationCoordinator.RealmPriorityAfter);
+        Assert.False(reservations.TryReserve(3, [ReservationKey.Role(2)]));
+        var woken = reservations.Changed;
+        Assert.False(reservations.Pulse());
+        Assert.False(woken.IsCompleted);
+        clock.Advance(ReservationCoordinator.StallGrace);
+        Assert.True(reservations.Pulse()); // GameLoop logs the holders
+        await woken.WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.True(reservations.TryReserve(3, [ReservationKey.Role(2)]));
+        // A realm request that gives up wakes what it held back.
+        reservations.Release(3);
+        Assert.False(reservations.TryReserve(4, [ReservationKey.Role(3)]));
+        woken = reservations.Changed;
+        reservations.Abandon(2);
+        await woken.WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.True(reservations.TryReserve(4, [ReservationKey.Role(3)]));
     }
 
     [Fact]

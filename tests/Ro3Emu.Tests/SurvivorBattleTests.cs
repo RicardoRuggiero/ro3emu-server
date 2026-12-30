@@ -28,17 +28,18 @@ public sealed partial class SurvivorBattleTests : IAsyncLifetime
 
     public Task InitializeAsync() => Task.CompletedTask;
 
-    private async Task HostAsync(int players, int teamSize)
+    private async Task HostAsync(int players, int teamSize, int mapLoops = 0)
     {
         // Five minutes into the exported weekly window of activity 114, past the realm's opening weeks.
         _clock.Set(ScheduleRows.Weekly(114, new DateTime(2026, 11, 10), _clock.LocalTimeZone).Start + 300);
         var (port, micro, game) = TestPorts.FreePorts();
         _app = ServerHost.Create([], o =>
         {
-            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = port; o.MicroGatePort = micro; o.GameGatePort = game;
             o.SeasonStart = "2026-10-05";
             o.ChickenTestPlayers = players; o.ChickenTestTeamSize = teamSize; // test aid
+            o.Loops.MapLoops = mapLoops;
         }, _clock);
         SureHitRolls.Install(_app);
         await _app.StartAsync();
@@ -49,7 +50,6 @@ public sealed partial class SurvivorBattleTests : IAsyncLifetime
     {
         if (_app == null) return;
         await _app.StopAsync(); await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -499,7 +499,7 @@ public sealed partial class SurvivorBattleTests : IAsyncLifetime
         Assert.Equal(2, loss.TeamStatistics.ExtraData[1012001].LongValue);
         await OnLoop(() =>
         {
-            Assert.Equal(2, Session(alice).TimedBattle!.ChickenRank);
+            Assert.Equal(2, Session(alice).Instances.TimedBattle!.ChickenRank);
             Assert.Equal(0, Battles.ActiveMatchCountForTest);
             Assert.False(Session(alice).Synced.ContainsKey(TimedBattleService.RoundSync));
             return Task.CompletedTask;
@@ -512,12 +512,5 @@ public sealed partial class SurvivorBattleTests : IAsyncLifetime
         public override DateTimeOffset GetUtcNow() => DateTimeOffset.FromUnixTimeSeconds(Interlocked.Read(ref _seconds));
         public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.FindSystemTimeZoneById("Central European Standard Time");
         public void Set(long value) => Interlocked.Exchange(ref _seconds, value);
-    }
-
-    private static string RepoRoot()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null && !Directory.Exists(Path.Combine(dir.FullName, "data", "config"))) dir = dir.Parent;
-        return dir?.FullName ?? throw new DirectoryNotFoundException("data/config");
     }
 }

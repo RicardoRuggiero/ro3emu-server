@@ -25,6 +25,35 @@ public sealed class StreamConvertorTests
         Assert.Equal(frames.SelectMany(f => f), received.SelectMany(r => r));
     }
 
+    [Theory]
+    [InlineData(System.IO.Compression.CompressionLevel.Fastest)]
+    [InlineData(System.IO.Compression.CompressionLevel.Optimal)]
+    [InlineData(System.IO.Compression.CompressionLevel.SmallestSize)]
+    [InlineData(System.IO.Compression.CompressionLevel.NoCompression)]
+    public void EveryOutboundLevelInflatesOnThePeer(System.IO.Compression.CompressionLevel level)
+    {
+        // ServerOptions.OutboundCompression: the peer inflates whatever level the server deflates at.
+        var key = Enumerable.Range(1, 20).Select(i => (byte)i).ToArray();
+        var server = new StreamConvertor(key, level);
+        var client = new StreamConvertor(key);
+        var random = new Random(11);
+        var frames = Enumerable.Range(0, 50).Select(i => { var b = new byte[random.Next(1, 5000)]; random.NextBytes(b); if (i % 2 == 0) Array.Fill(b, (byte)i); return b; }).ToList();
+        Assert.Equal(frames.SelectMany(f => f), frames.SelectMany(f => client.ConvertInput(server.ConvertOutput(f))));
+    }
+
+    [Fact]
+    public void TheOutboundLevelIsTheOneAsked()
+    {
+        var key = Enumerable.Range(1, 20).Select(i => (byte)i).ToArray();
+        var frame = Enumerable.Range(0, 20000).Select(i => (byte)(i % 7 == 0 ? i : 1)).ToArray();
+        int Packed(System.IO.Compression.CompressionLevel level) => new StreamConvertor(key, level).ConvertOutput(frame).Length;
+        Assert.True(Packed(System.IO.Compression.CompressionLevel.SmallestSize) < Packed(System.IO.Compression.CompressionLevel.NoCompression) / 4);
+        Assert.Throws<ArgumentOutOfRangeException>(() => Ro3Emu.Server.ServerHost.ResolveOptions(["--Ro3Emu:OutboundCompression=9"]));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Ro3Emu.Server.ServerHost.ResolveOptions(["--Ro3Emu:OutboundCompression=0"]));
+        Assert.Equal(System.IO.Compression.CompressionLevel.Optimal,
+            Ro3Emu.Server.ServerHost.ResolveOptions(["--Ro3Emu:OutboundCompression=Optimal"]).OutboundCompression);
+    }
+
     [Fact]
     public void OutboundFramesReuseTheirBuffers()
     {
@@ -42,5 +71,34 @@ public sealed class StreamConvertorTests
         for (int i = 0; i < 1000; i++) { batch.SetLength(0); server.ConvertOutput(frame, batch); }
         long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.True(allocated < 200_000, $"{allocated} bytes for 1000 frames");
+    }
+
+    [Fact]
+    public void PartialByteChunksAcrossFrameBoundariesInflateCleanly()
+    {
+        var key = Enumerable.Range(10, 20).Select(i => (byte)i).ToArray();
+        var server = new StreamConvertor(key);
+        var client = new StreamConvertor(key);
+        var expected = new List<byte>();
+        var wire = new MemoryStream();
+        var random = new Random(42);
+        for (int i = 0; i < 40; i++)
+        {
+            var payload = new byte[random.Next(1, 500)];
+            random.NextBytes(payload);
+            expected.AddRange(payload);
+            client.ConvertOutput(payload, wire);
+        }
+
+        var received = new List<byte>();
+        byte[] allWire = wire.ToArray();
+        int pos = 0;
+        while (pos < allWire.Length)
+        {
+            int step = Math.Min(random.Next(1, 7), allWire.Length - pos);
+            received.AddRange(server.ConvertInput(allWire.AsSpan(pos, step)));
+            pos += step;
+        }
+        Assert.Equal(expected, received);
     }
 }

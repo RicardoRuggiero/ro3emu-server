@@ -6,6 +6,7 @@ using Romsg;
 using Ro3Emu.Bot;
 using Ro3Emu.Server;
 using Ro3Emu.Server.Accounts;
+using Ro3Emu.Server.Accounts.Persistence;
 using Ro3Emu.Server.Economy;
 using Ro3Emu.Server.Game;
 using Ro3Emu.Server.Game.Ownership;
@@ -40,7 +41,7 @@ public sealed class GuildCaravanTests : IAsyncLifetime
         var (web, micro, game) = TestPorts.FreePorts();
         _app = ServerHost.Create([], o =>
         {
-            o.DataDir = _dir; o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.DataDir = _dir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = web; o.MicroGatePort = micro; o.GameGatePort = game;
             o.SeasonStart = "2026-10-05"; o.PlayBook = 101;
         }, _clock);
@@ -226,11 +227,20 @@ public sealed class GuildCaravanTests : IAsyncLifetime
         return json.RootElement.GetProperty("Money").GetInt64();
     }
 
-    private static string RepoRoot()
+    /// <summary>A departure pushes the new version to every online member; one who may not run the caravan (below its
+    /// level) threw CaravanMembershipChangedException, which ended the request and dropped the departing player.</summary>
+    [ClientDataFact]
+    public async Task AnIneligibleOnlineMemberDoesNotEndADeparture()
     {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-            if (File.Exists(Path.Combine(dir.FullName, "Ro3Emu.slnx"))) return dir.FullName;
-        throw new DirectoryNotFoundException("repository root");
+        await using var alice = await InWorld("Alice");
+        await using var bob = await InWorld("Bob");
+        long guild = await Guild(alice);
+        await Join(alice, bob, guild);
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        var bobSession = _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Role?.Name == "Bob");
+        await loop.InvokeAsync(() => { bobSession.Progress!.Level = 1; return Task.CompletedTask; });
+        var first = await Show(alice);
+        Assert.Equal(0, (await LoadFiveAndDepart(alice, "Alice", first)).Result); // still connected: its next panel
     }
 
     [ClientDataFact]
@@ -328,6 +338,7 @@ public sealed class GuildCaravanTests : IAsyncLifetime
         Assert.Equal(2681, depart.AwardId); // Eight loaded slots select GuildTransportTaskConfig threshold 8.
         Assert.Contains(depart.Award.Rewards, x => x.ItemEntry == 104 && x.Stack == 1000);
         Assert.Contains(depart.Award.Rewards, x => x.ItemEntry == 102 && x.Stack == 2000);
+        Assert.Equal([1], [.. depart.Award.RewardType]);
         Assert.Equal(moneyBefore + 1000, guildStore.Get(guild)!.Money);
         Assert.Equal(contributionBefore + 2000, guildStore.Get(guild)!.Members[(long)alice.Self.Uuid].CurContribute);
         Assert.Equal(personalBefore + 2000, _app.Services.GetRequiredService<SessionRegistry>().All()
@@ -366,8 +377,8 @@ public sealed class GuildCaravanTests : IAsyncLifetime
                 _app.Services.GetRequiredService<CharacterService>().CountOf(session, 5));
             if (round == 0)
             {
-                Assert.True(session.DailyRows!.ActivityData[101].TaskCompleteTimes == 1,
-                    $"daily={session.DailyRows.ActivityData[101].TaskCompleteTimes}; task={session.Tasks!.Infos.GetValueOrDefault(500080)}; completed={session.Tasks.CompleteTaskNum.GetValueOrDefault(500080)}; function={_app.Services.GetRequiredService<FunctionService>().IsOpen(session, 1320)}");
+                Assert.True(session.Activities.DailyRows!.ActivityData[101].TaskCompleteTimes == 1,
+                    $"daily={session.Activities.DailyRows.ActivityData[101].TaskCompleteTimes}; task={session.Tasks!.Infos.GetValueOrDefault(500080)}; completed={session.Tasks.CompleteTaskNum.GetValueOrDefault(500080)}; function={_app.Services.GetRequiredService<FunctionService>().IsOpen(session, 1320)}");
             }
         }
         Assert.Equal(5, show.CurRound);
@@ -376,7 +387,7 @@ public sealed class GuildCaravanTests : IAsyncLifetime
         await alice.SendGameAsync(GuildCaravanService.Depart, new GuildCatShopDepartReq());
         Assert.Equal(ErrorCodes.CaravanDeparted,
             (await Next(alice, GuildCaravanService.Depart, GuildCatShopDepartResp.Parser)).Result);
-        Assert.Equal(1, session.DailyRows!.ActivityData[101].TaskCompleteTimes);
+        Assert.Equal(1, session.Activities.DailyRows!.ActivityData[101].TaskCompleteTimes);
     }
 
     [ClientDataFact]
@@ -426,7 +437,7 @@ public sealed class GuildCaravanTests : IAsyncLifetime
         Assert.Equal(8, today.SkuData.Count);
         Assert.All(today.SkuData, x => Assert.Equal(0, (int)x.Status));
         Assert.Equal(0, _app.Services.GetRequiredService<SessionRegistry>().All()
-            .Single(x => x.Role?.Id == roleId).DailyRows!.ActivityData[101].TaskCompleteTimes);
+            .Single(x => x.Role?.Id == roleId).Activities.DailyRows!.ActivityData[101].TaskCompleteTimes);
     }
 
     [ClientDataFact]
@@ -445,7 +456,7 @@ public sealed class GuildCaravanTests : IAsyncLifetime
         var initialGuild = store.Get(guildId)!;
         long fundsBefore = initialGuild.Money;
         long contributionBefore = initialGuild.Members[roleId].CurContribute;
-        var before = MarketEconomyEvidence.Cut(_dir, RepoRoot());
+        var before = MarketEconomyEvidence.Cut(_dir, ClientData.RepoRoot);
         var accounts = _app.Services.GetRequiredService<AccountStore>();
         int advanced = 0;
         accounts.BeforeOwnedCommitForTest = label =>
@@ -476,8 +487,8 @@ public sealed class GuildCaravanTests : IAsyncLifetime
         Assert.Equal(fundsBefore + 1000, store.Get(guildId)!.Money);
         Assert.Equal(contributionBefore + 1000, store.Get(guildId)!.Members[roleId].CurContribute);
         Assert.Equal("revision advance during rollover", store.Get(guildId)!.Notice);
-        var after = MarketEconomyEvidence.Cut(_dir, RepoRoot());
-        var ledger = MarketEconomyEvidence.Exact(_dir, RepoRoot(), before, after);
+        var after = MarketEconomyEvidence.Cut(_dir, ClientData.RepoRoot);
+        var ledger = MarketEconomyEvidence.Exact(_dir, ClientData.RepoRoot, before, after);
         // The realm's one-second stall maintenance may commit its own receipt in this window (C/D 15: no longer at login).
         Assert.Single(ledger.Receipts, r => r.CommandKind == "guild-caravan-rollover");
         Assert.Contains(ledger.Legs, leg => leg.Kind == EconomyLegKind.Source
@@ -535,7 +546,7 @@ public sealed class GuildCaravanTests : IAsyncLifetime
             "Expiring reward", "Caravan rollover fixture", [new(2, 7), new(1000000, 3)],
             expiresAt: _clock.GetUtcNow().AddSeconds(1));
         Assert.Contains(Mailbox(role).Letters, letter => letter.Id == expiredId && !letter.Claimed);
-        var before = MarketEconomyEvidence.Cut(_dir, RepoRoot());
+        var before = MarketEconomyEvidence.Cut(_dir, ClientData.RepoRoot);
         long moneyBefore = _app.Services.GetRequiredService<GuildStore>().Get(guild)!.Money;
 
         _clock.Advance(10 * 60);
@@ -549,8 +560,8 @@ public sealed class GuildCaravanTests : IAsyncLifetime
         Assert.Contains(compensation.Attachments, attachment => attachment.Entry == 102 && attachment.Count == 1000);
         Assert.Equal(moneyBefore + 1000, _app.Services.GetRequiredService<GuildStore>().Get(guild)!.Money);
 
-        var after = MarketEconomyEvidence.Cut(_dir, RepoRoot());
-        var ledger = MarketEconomyEvidence.Exact(_dir, RepoRoot(), before, after);
+        var after = MarketEconomyEvidence.Cut(_dir, ClientData.RepoRoot);
+        var ledger = MarketEconomyEvidence.Exact(_dir, ClientData.RepoRoot, before, after);
         // The ten-minute advance can also restock the realm's system stalls in this window (their own receipt).
         var receipt = Assert.Single(ledger.Receipts, r => r.CommandKind == "guild-caravan-rollover");
         string source = $"guild-caravan:{role}:{day}:0";
@@ -834,6 +845,39 @@ public sealed class GuildCaravanTests : IAsyncLifetime
         Assert.Single(Mailbox(bobId).Letters, x => x.TemplateId == 1023);
         string source = $"guild-caravan:help:{guild}:{bobId}:{version / 1_000_000}:0:{request.Index}";
         Assert.Equal(0, SourceLegs(source, bobId).Receipts);
+    }
+
+    /// <summary>
+    /// A select reserves the other members' roles only for a login that credits the treasury (stage E1.5). When 05:00
+    /// passes between the select's keys and the caravan step, the compensation it did not foresee still pays: the login
+    /// keeps to what the select holds and defers the projections of the members it does not.
+    /// </summary>
+    [ClientDataFact]
+    public async Task ALoginOverTheDailyRolloverPaysTheLoadedOrderWithinTheSelectsKeys()
+    {
+        await using var alice = await InWorld("Alice");
+        long guild = await Guild(alice);
+        long bobId;
+        await using (var bob = await InWorld("Bob"))
+        {
+            bobId = (long)bob.Self!.Uuid;
+            await Join(alice, bob, guild);
+            await LoadFive(bob, "Bob", await Show(bob));
+        }
+        long fundsBefore = _app.Services.GetRequiredService<GuildStore>().Get(guild)!.Money;
+        var select = _app.Services.GetRequiredService<RoleSessionService>();
+        try
+        {
+            select.SelectionPhaseForTest = (phase, _) =>
+            {
+                if (phase == "AfterBindBeforeLoad") _clock.Advance(11 * 60);
+                return Task.CompletedTask;
+            };
+            await using var again = await InWorld("Bob", create: false);
+        }
+        finally { select.SelectionPhaseForTest = null; }
+        Assert.Single(Mailbox(bobId).Letters, x => x.TemplateId == 1023);
+        Assert.True(_app.Services.GetRequiredService<GuildStore>().Get(guild)!.Money > fundsBefore);
     }
 
     [ClientDataFact]
@@ -1406,5 +1450,30 @@ public sealed class GuildCaravanTests : IAsyncLifetime
         await alice.SendGameAsync(GuildCaravanService.Submit, new GuildCatShopItemSubmitReq
         { SkuIndex = sku.Index, DayVersion = show.DayVersion });
         Assert.Equal(0, (await Next(alice, GuildCaravanService.Submit, GuildCatShopItemSubmitResp.Parser)).Result);
+    }
+
+    [ClientDataFact]
+    public async Task TheDailySweepSkipsADeletedRolesCaravan()
+    {
+        long roleId;
+        await using (var alice = await InWorld("Alice"))
+        {
+            roleId = (long)alice.Self!.Uuid;
+            await Guild(alice);
+            await Show(alice);
+        }
+        var accounts = _app.Services.GetRequiredService<AccountStore>();
+        long tomorrow = GameCalendar.CurrentDayNumber(_clock) + 1;
+        Assert.Contains(roleId, await accounts.ReadAsync<List<long>>(new CaravanStaleRoleIdsReadPlan(tomorrow)));
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_dir, "ro3emu.db")}"))
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "UPDATE role SET deleted_time=1 WHERE id=$id";
+            cmd.Parameters.AddWithValue("$id", roleId);
+            Assert.Equal(1, cmd.ExecuteNonQuery());
+        }
+        ClearOwnPool();
+        Assert.DoesNotContain(roleId, await accounts.ReadAsync<List<long>>(new CaravanStaleRoleIdsReadPlan(tomorrow)));
     }
 }

@@ -1,4 +1,5 @@
 using System.Net;
+using Microsoft.Extensions.Configuration;
 using Ro3Emu.Server;
 
 namespace Ro3Emu.Tests;
@@ -83,5 +84,49 @@ public sealed class ServerOptionsTests
     public void InvalidExplicitBindAddressIsRejected(string bindAddress)
     {
         Assert.Throws<FormatException>(() => new ServerOptions { BindAddress = bindAddress }.ListenAddress());
+    }
+
+    [Theory] // #633: a meditation recovery below the original's or past 1000% stops the start
+    [InlineData(99)]
+    [InlineData(1001)]
+    public void AMeditationRecoveryOutsideItsRangeIsRefused(int percent) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => ServerHost.ResolveOptions([$"--Ro3Emu:MeditationRecoveryPercent={percent}"]));
+
+    [Fact]
+    public void MeditationRecoversAsTheOriginalByDefault()
+    {
+        Assert.Equal(100, new ServerOptions().MeditationRecoveryPercent);
+        Assert.Equal(300, ServerHost.ResolveOptions(["--Ro3Emu:MeditationRecoveryPercent=300"]).MeditationRecoveryPercent);
+    }
+
+    [Fact]
+    public void CollectionAfterPreloadRequiresAnExplicitOptIn()
+    {
+        var configuration = new ConfigurationManager();
+        ShippedDefaults.AddTo(configuration);
+        Assert.False(Assert.IsType<ServerOptions>(configuration.GetSection("Ro3Emu").Get<ServerOptions>()).CollectAfterPreload);
+        configuration.AddCommandLine(["--Ro3Emu:CollectAfterPreload=true"]);
+        Assert.True(Assert.IsType<ServerOptions>(configuration.GetSection("Ro3Emu").Get<ServerOptions>()).CollectAfterPreload);
+        Assert.False(new ServerOptions().CollectAfterPreload);
+    }
+
+    [Fact]
+    public void TheReleasedServerSplitsItsLoopUnlessTheOperatorSaysOtherwise()
+    {
+        static LoopOptions Loops(params string[] args)
+        {
+            var configuration = new ConfigurationManager();
+            configuration.AddCommandLine(args);
+            ShippedDefaults.AddTo(configuration);
+            return configuration.GetSection("Ro3Emu").Get<ServerOptions>()!.Loops;
+        }
+
+        var shipped = Loops();
+        Assert.InRange(shipped.MapLoops, 2, 8);
+        Assert.True(shipped.Threads);
+        var operatorChoice = Loops("--Ro3Emu:Loops:Threads=false", "--Ro3Emu:Loops:MapLoops=0");
+        Assert.Equal(0, operatorChoice.MapLoops);
+        Assert.False(operatorChoice.Threads);
+        Assert.Equal(0, new ServerOptions().Loops.MapLoops); // the tests' hosts keep one thread
     }
 }

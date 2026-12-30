@@ -24,6 +24,7 @@ public sealed partial class StallsTests : IAsyncLifetime
     private readonly MutableClock _clock = new();
     private static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
     private WebApplication _app = null!;
+    private int _mapLoops;
     private string _http = "";
     private T Service<T>() where T : notnull => _app.Services.GetRequiredService<T>();
     private GameSession Session(BotClient bot) => Service<SessionRegistry>().All().Single(s => s.Account == bot.Account && s.Role != null);
@@ -36,8 +37,9 @@ public sealed partial class StallsTests : IAsyncLifetime
         var (port, microPort, gamePort) = TestPorts.FreePorts();
         _app = ServerHost.Create([], o =>
         {
-            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = port; o.MicroGatePort = microPort; o.GameGatePort = gamePort;
+            o.Loops.MapLoops = _mapLoops;
         }, _clock);
         await _app.StartAsync(); _http = $"http://127.0.0.1:{port}";
     }
@@ -45,7 +47,6 @@ public sealed partial class StallsTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         await _app.StopAsync(); await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -110,6 +111,14 @@ public sealed partial class StallsTests : IAsyncLifetime
             return ((string)r["MailId"]!, Convert.ToInt32(p["cfg_id"]), (bool)p["giftReceived"]!,
                 p.TryGetValue("items", out var bytes) ? MailItemList.Parser.ParseFrom((byte[])bytes!) : new MailItemList());
         })];
+    }
+
+    private async Task<byte[]> SaleMailParams(BotClient seller)
+    {
+        var reply = await seller.MicroAsync("MailService", "getUserMailList", new() { ["Uid"] = Id(seller).ToString(System.Globalization.CultureInfo.InvariantCulture), ["Start"] = 0, ["Limit"] = 150, ["MailType"] = 1 });
+        var sale = Assert.IsType<object?[]>(reply["MailList"]).Select(raw => Assert.IsType<Dictionary<object, object?>>(Assert.IsType<Dictionary<object, object?>>(raw)["Params"]))
+            .Single(p => Convert.ToInt32(p["cfg_id"], System.Globalization.CultureInfo.InvariantCulture) == 1029);
+        return Assert.IsType<byte[]>(sale["content_params"]);
     }
 
     private async Task Claim(BotClient bot, params int[] templates)
@@ -259,6 +268,45 @@ public sealed partial class StallsTests : IAsyncLifetime
     }
 
     [ClientDataFact]
+    public async Task AnOfflineStallsTaxIsReadOncePerWeekNotEverySecond()
+    {
+        // Two minutes before Monday 00:00 UTC, the stalls' weekly boundary.
+        var now = _clock.GetUtcNow();
+        var monday = new DateTimeOffset(now.UtcDateTime.Date.AddDays(7 - ((int)now.UtcDateTime.DayOfWeek + 6) % 7), TimeSpan.Zero);
+        _clock.Advance(monday - TimeSpan.FromMinutes(2) - now);
+        long sellerId;
+        await using (var seller = await InWorld("Seller"))
+        {
+            await Ready(seller);
+            await Gm(seller, "!item 1000100 3");
+            Assert.Equal(0, (await Open(seller, Offer(Items(seller).Single(i => i.Entry == 1000100).Guid))).Result);
+            sellerId = Id(seller);
+        }
+        // Offline on the server too: an attached seller's saved data is served from its login snapshot, not read.
+        var until = DateTime.UtcNow + Wait;
+        while (Service<AccountStore>().Snapshots.IsInstalled(sellerId))
+        {
+            Assert.True(DateTime.UtcNow < until, "the seller's logout never finished");
+            await SettleStalls();
+        }
+        await SettleStalls(); // the offline stall's first check this week
+        var accounts = Service<AccountStore>();
+        int reads = 0;
+        accounts.ReadSyncObserved = (label, onLoop) => { if (onLoop && label == "role/capture-blob") Interlocked.Increment(ref reads); };
+        try
+        {
+            for (int second = 0; second < 3; second++) await SettleStalls();
+            Assert.Equal(0, Volatile.Read(ref reads)); // nothing changes for an idle stall within the week
+            _clock.Advance(TimeSpan.FromMinutes(3));
+            await SettleStalls();
+            Assert.Equal(1, Volatile.Read(ref reads)); // a new week: the owner's saved sales are read again
+            for (int second = 0; second < 3; second++) await SettleStalls();
+            Assert.Equal(1, Volatile.Read(ref reads));
+        }
+        finally { accounts.ReadSyncObserved = null; }
+    }
+
+    [ClientDataFact]
     public async Task RestartRestoresOfflinePlayerStallOnItsOpeningLine()
     {
         long sellerId;
@@ -274,11 +322,11 @@ public sealed partial class StallsTests : IAsyncLifetime
             Assert.Equal(0, (await Next(seller, MsgId.SceneLoaded, SceneLoadedResp.Parser)).Result);
             await Next(seller, MsgId.EntitySelf, EntitySelf.Parser);
             sellerId = Id(seller);
+            await Service<GameLoop>().InvokeAsync(() => { Session(seller).Face = 135f; return Task.CompletedTask; });
             Assert.Equal(0, (await Open(seller, Offer(Items(seller).Single(i => i.Entry == 1000100).Guid))).Result);
         }
 
         await _app.StopAsync(); await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         await InitializeAsync(); // Same market DB; no owner connected and no saved login line.
         await using var buyer = await InWorld("Buyer");
         await Ready(buyer);
@@ -291,14 +339,49 @@ public sealed partial class StallsTests : IAsyncLifetime
         await buyer.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = line.SceneEntry });
         Assert.Equal(0, (await Next(buyer, MsgId.SceneLoaded, SceneLoadedResp.Parser)).Result);
         await Next(buyer, MsgId.EntitySelf, EntitySelf.Parser);
-        await Next(buyer, GameAoiSink.SyncAoiView, AoIViewChangeData.Parser,
+        var restored = await Next(buyer, GameAoiSink.SyncAoiView, AoIViewChangeData.Parser,
             view => view.Bases.Any(entity => entity.StallsInfo?.StallsID == sellerId));
+        Assert.Equal(135f, restored.Bases.Single(entity => entity.StallsInfo?.StallsID == sellerId).Face); // kept across the restart
         await buyer.SendGameAsync(StallsService.View, new PlayerStallsSyncBuyerStallsInfoReq
         { StallsID = sellerId, SceneEntryID = 10100, SceneLineNum = 2 });
         var listing = await Next(buyer, StallsService.View, PlayerStallsSyncBuyerStallsInfoResp.Parser);
         Assert.Equal(0, listing.Result);
         Assert.Equal(2, listing.Info.Baseinfo.SceneLineNum);
         Assert.Equal(0, await Purchase(buyer, sellerId, listing.Info.Itembase[0].StallsItemID));
+    }
+
+    [ClientDataFact]
+    public async Task StallActorWearsTheSellersWornWardrobe()
+    {
+        await using var seller = await InWorld("Outfit"); await using var buyer = await InWorld("Looker");
+        await Ready(seller); await Ready(buyer);
+        await Gm(seller, "!item 1000100 2");
+        long guid = Items(seller).Single(i => i.Entry == 1000100).Guid;
+        // An outfit slot beside the creation hair: the puppet must not fall back to the hair-only look.
+        var worn = await Service<GameLoop>().InvokeAsync(() =>
+        {
+            var wardrobe = Session(seller).Profile.Wardrobe!; wardrobe.CurUseAppearances[2] = 4242;
+            return Task.FromResult(wardrobe.CurUseAppearances.ToDictionary(p => p.Key, p => p.Value));
+        });
+        Assert.Equal(0, (await Open(seller, Offer(guid))).Result);
+        var aoi = await Next(buyer, GameAoiSink.SyncAoiView, AoIViewChangeData.Parser, m => m.Bases.Any(b => b.StallsInfo?.StallsID == Id(seller)));
+        var stall = aoi.Bases.Single(b => b.StallsInfo?.StallsID == Id(seller)).StallsInfo;
+        Assert.Equal(worn.OrderBy(p => p.Key), stall.CurUseAppearances.OrderBy(p => p.Key));
+    }
+
+    [ClientDataFact]
+    public async Task StallActorFacesWhereItsSellerFacedWhenOpening()
+    {
+        await using var seller = await InWorld("Facer"); await using var buyer = await InWorld("Watcher");
+        await Ready(seller); await Ready(buyer);
+        await Gm(seller, "!item 1000100 2");
+        long guid = Items(seller).Single(i => i.Entry == 1000100).Guid;
+        await Service<GameLoop>().InvokeAsync(() => { Session(seller).Face = 135f; return Task.CompletedTask; });
+        Assert.Equal(0, (await Open(seller, Offer(guid))).Result);
+        var aoi = await Next(buyer, GameAoiSink.SyncAoiView, AoIViewChangeData.Parser, m => m.Bases.Any(b => b.StallsInfo?.StallsID == Id(seller)));
+        var actor = aoi.Bases.Single(b => b.StallsInfo?.StallsID == Id(seller));
+        Assert.Equal(135f, actor.Face);
+        Assert.Equal(135f, actor.MovementInfo.Face);
     }
 
     [ClientDataFact]
@@ -335,6 +418,9 @@ public sealed partial class StallsTests : IAsyncLifetime
         Assert.Equal(42, received.Attrs![999]); Assert.Equal("history", received.StringAttrs![510]);
         Assert.Equal(5, received.Enchantments[7].Attr[103]); Assert.Equal(123, received.Enchantments[7].GetTime);
         Assert.Equal(2, received.BindType); Assert.NotEqual(guid, received.Guid);
+        var sale = StallsRecord.Parser.ParseFrom(await SaleMailParams(seller)); // the client reads mail 1029 as a StallsRecord
+        Assert.Equal((1000100, 1, Id(buyer), "Buyer", 2), (sale.ItemEntryID, sale.ItemNum, sale.Buyerid, sale.Buyername, sale.CoinEntryID));
+        Assert.Equal(9100, sale.Gainmoney); Assert.Equal(900, sale.Tradetax);
         await Claim(seller, 1029); Assert.Equal(9100, Money(seller, 2));
         await seller.SendGameAsync(StallsService.End, new PlayerStallsEndReq());
         Assert.Equal(0, (await Next(seller, StallsService.End, PlayerStallsEndResp.Parser)).Result);
@@ -343,6 +429,43 @@ public sealed partial class StallsTests : IAsyncLifetime
         await Claim(seller, 1030);
         Assert.Equal(2, Items(seller).Where(i => i.Entry == 1000100).Sum(i => i.Stack));
         Assert.Equal(ErrorCodes.StallMissing, await Purchase(buyer, Id(seller), offer.StallsItemID));
+    }
+
+    /// <summary>
+    /// A stall's projection is the world's (stage E1.5): opening, buying and closing publish it from the world's loop, and
+    /// the seller's synced view and both players' notices go out on their own loops.
+    /// </summary>
+    [ClientDataFact]
+    public async Task StallPublicationFromMapLoopsRunsOnTheWorldsLoop()
+    {
+        await _app.StopAsync(); await _app.DisposeAsync();
+        _mapLoops = 2;
+        await InitializeAsync();
+        await using var seller = await InWorld("Seller"); await using var buyer = await InWorld("Buyer");
+        await Ready(seller); await Ready(buyer);
+        await Gm(seller, "!item 1000100 3"); await Gm(buyer, "!item 2 50000");
+        long guid = Items(seller).Single(i => i.Entry == 1000100).Guid;
+        var shards = Service<LoopShards>();
+        await Service<GameLoop>().InvokeAsync(() => { shards.Reset(); return Task.CompletedTask; });
+        var opened = await Open(seller, Offer(guid)); Assert.Equal(0, opened.Result);
+        await Next(buyer, GameAoiSink.SyncAoiView, AoIViewChangeData.Parser, m => m.Bases.Any(b => b.StallsInfo?.StallsID == Id(seller)));
+        await buyer.SendGameAsync(StallsService.View, new PlayerStallsSyncBuyerStallsInfoReq { StallsID = Id(seller), SceneEntryID = 10100, SceneLineNum = 1 });
+        Assert.Equal(0, (await Next(buyer, StallsService.View, PlayerStallsSyncBuyerStallsInfoResp.Parser)).Result);
+        Assert.Equal(0, await Purchase(buyer, Id(seller), Assert.Single(opened.Info.Itembase).StallsItemID));
+        await Next(buyer, StallsService.BuyerChange, PlayerStallsSyncBuyerStallsInfoNtf.Parser);
+        await seller.SendGameAsync(StallsService.End, new PlayerStallsEndReq());
+        int mark = seller.Inbox.Snapshot().Count;
+        Assert.Equal(0, (await Next(seller, StallsService.End, PlayerStallsEndResp.Parser)).Result);
+        await Next(buyer, StallsService.BuyerChange, PlayerStallsSyncBuyerStallsInfoNtf.Parser, m => m.Info.BEnd);
+        // The seller's view in its order: the reply, its synced metadata, the settlement, then the closed stall.
+        await Next(seller, StallsService.Change, PlayerStallsChangeNtf.Parser, m => m.Info.Baseinfo.StallsID == 0);
+        var order = seller.Inbox.Snapshot().Skip(mark).Select(e => e.MsgId)
+            .Where(id => id is StallsService.End or StallsService.Sync or StallsService.Settlement or StallsService.Change).ToList();
+        Assert.Equal([StallsService.End, StallsService.Sync, StallsService.Settlement, StallsService.Change], order);
+        var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(shards.Snapshot(400));
+        Assert.Equal(2, snapshot.GetProperty("mapLoops").GetInt32());
+        var origins = snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}").ToList();
+        Assert.Empty(origins); // no cross-loop count at all: the market and the projection on W, the views on M
     }
 
     [ClientDataFact]
@@ -500,7 +623,6 @@ public sealed partial class StallsTests : IAsyncLifetime
         }
 
         await _app.StopAsync(); await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         await InitializeAsync(); // Same database, fresh services, sessions, world and inventory objects.
         await using var returningBuyer = await InWorld("Buyer", create: false);
         await Warp(returningBuyer, 10111, 251, 2);
@@ -527,13 +649,6 @@ public sealed partial class StallsTests : IAsyncLifetime
         await returningSeller.SendGameAsync(StallsService.Info, new PlayerStallsInfoReq());
         var info = await Next(returningSeller, StallsService.Info, PlayerStallsInfoResp.Parser);
         Assert.Equal(sellerId, info.CurrentStallsID); Assert.Empty(info.Info.Itembase);
-    }
-
-    private static string RepoRoot()
-    {
-        for (var d = new DirectoryInfo(AppContext.BaseDirectory); d != null; d = d.Parent)
-            if (File.Exists(Path.Combine(d.FullName, "Ro3Emu.slnx"))) return d.FullName;
-        throw new DirectoryNotFoundException();
     }
     private sealed class MutableClock : TimeProvider
     {

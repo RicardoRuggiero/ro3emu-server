@@ -54,7 +54,24 @@ public interface IAoiSink
 /// </summary>
 public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> log)
 {
+    internal TimeProvider Clock => loop.Time;
+    /// <summary>Stage E1 accounting, handed to each unit added to a map (WorldUnit.Shards).</summary>
+    internal LoopShards? Shards => loop.Shards;
+    internal long NowMs => loop.NowMs;
     internal void TrackDetached(string name, Func<Task> work) => loop.TrackRuntimeDetached(name, work);
+    /// <summary>Awaited work on the loop of a map (GameLoop.OnMapAsync).</summary>
+    internal Task OnMapAsync(long worldScene, Func<Task> work) => loop.OnMapAsync(worldScene, work);
+
+    /// <summary>A player arriving on a map: <paramref name="work"/> runs on the map's loop with the session pinned to it
+    /// (<see cref="GameSession.ArrivalShard"/>), the first attach of a login included (stage E1.4).</summary>
+    internal async Task<bool> ArriveAsync(GameSession session, long worldScene, Func<Task<bool>> work)
+    {
+        if (loop.Shards is not { Enabled: true } shards || worldScene == 0) return await work();
+        int shard = shards.ShardOf(worldScene);
+        session.ArrivalShard = shard;
+        try { return await shards.RunAsync(shard, work); }
+        finally { session.ArrivalShard = null; }
+    }
     /// <summary>Map units are the client's world coordinates (spawn 156,192 on a ~300-unit field).</summary>
     public const float ViewRadius = 60f;
     private const float LeaveRadius = ViewRadius + 8f;
@@ -63,18 +80,13 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// <summary>Grid cell edge: at least the leave radius, so a 3x3 block holds everything a move can affect.</summary>
     private const float CellSize = LeaveRadius;
 
-    private readonly Dictionary<long, List<GameSession>> _scenes = [];
-    private readonly Dictionary<long, Dictionary<(int X, int Z), List<GameSession>>> _grids = [];
-    private readonly Dictionary<GameSession, (long Scene, int X, int Z)> _cells = [];
-    private readonly Dictionary<long, MapInstance> _maps = [];
+    /// <summary>Each map's AOI (World.Dispatch.cs), under _sync. A session's own place in it is on the session
+    /// (GameSession.AoiMember, AoiIndexed, AoiCell), so a move or a leave touches only its map.</summary>
+    private readonly Dictionary<long, SceneAoi> _aoi = [];
+    /// <summary>The runtime maps, created and dropped by the loops that own them (stage E2: on their own threads).</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, MapInstance> _maps = [];
+    private readonly Lock _mapsSync = new();
     private readonly object _sync = new();
-    // AOI membership is chosen under _sync, while writes await sockets. Serialize player/pet transitions across
-    // both phases so a lineup refresh cannot send a pet before a simultaneous owner's 31037 enter.
-    private readonly SemaphoreSlim _aoiDispatch = new(1, 1);
-    // MoveCoreAsync runs only under _aoiDispatch (not reentrant), so its per-walk lists are reused (stage G: they were
-    // 238 MB a minute of garbage at 500 players).
-    private readonly List<(GameSession Viewer, GameSession Subject, Change Kind)> _moveWork = [];
-    private readonly List<GameSession> _moveEdges = [], _moveMovers = [];
 
     /// <summary>Persistent per-unit presentation follows its 31037 base for each newly entering viewer.</summary>
     public List<Func<GameSession, WorldUnit, Task>> UnitEntered { get; } = [];
@@ -82,6 +94,9 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     public List<Func<GameSession, GameSession, Task>> PlayerEntered { get; } = [];
     /// <summary>Presentation owners release per-unit state after any removal path, including instance cleanup.</summary>
     public List<Func<WorldUnit, Task>> UnitRemoved { get; } = [];
+    /// <summary>A runtime map left the world (a closed instance, a retired line), before its loop placement is dropped:
+    /// state a service keeps per map on the map's loop goes now, without placing the map again.</summary>
+    public SyncHook<long> MapRemoved { get; } = new("World.MapRemoved");
 
     private async Task AfterUnitEnteredAsync(GameSession viewer, WorldUnit unit)
     {
@@ -98,22 +113,36 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// <summary>The simulation of a map, created and put on the game loop's tick on first use.</summary>
     public MapInstance Map(long sceneEntry)
     {
-        if (!_maps.TryGetValue(sceneEntry, out var map))
+        if (_maps.TryGetValue(sceneEntry, out var map)) return map;
+        lock (_mapsSync)
         {
+            if (_maps.TryGetValue(sceneEntry, out map)) return map;
             _maps[sceneEntry] = map = new MapInstance(sceneEntry, this);
             loop.Add(map);
         }
         return map;
     }
 
+    /// <summary>The simulation of a map if it exists: a read that must not create (and put on the tick) a map that
+    /// closed or never opened.</summary>
+    public MapInstance? TryMap(long worldScene) => _maps.GetValueOrDefault(worldScene);
+
     /// <summary>Every server unit on every map.</summary>
     public IEnumerable<WorldUnit> AllUnits() => _maps.Values.SelectMany(m => m.Units);
 
     /// <summary>The server units of one runtime map (empty when it has none); never creates the map.</summary>
-    public IEnumerable<WorldUnit> UnitsIn(long worldScene) => _maps.TryGetValue(worldScene, out var map) ? map.Units : [];
+    public IReadOnlyList<WorldUnit> UnitsIn(long worldScene) => _maps.TryGetValue(worldScene, out var map) ? map.Units : [];
+
+    /// <summary>The server units near a point of a runtime map (MapInstance.Near); never creates the map.</summary>
+    public IEnumerable<WorldUnit> UnitsNear(long worldScene, float x, float z, float radius) =>
+        _maps.TryGetValue(worldScene, out var map) ? map.Near(x, z, radius) : [];
+
+    /// <summary>The unit is still on its map; never creates the map (a removed unit's map may be closed).</summary>
+    public bool Holds(WorldUnit unit) => _maps.TryGetValue(unit.WorldScene, out var map) && map.Contains(unit);
 
     public async Task AddUnitAsync(WorldUnit unit)
     {
+        loop.Shards?.TouchMap(unit.WorldScene, "world");
         var entered = new List<GameSession>();
         await unit.PresentationGate.WaitAsync();
         try
@@ -123,7 +152,8 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
             Map(unit.WorldScene).Add(unit);
             List<GameSession> near;
             lock (_sync) near = [.. NearLocked(unit.WorldScene, unit.X, unit.Z)];
-            foreach (var player in near.Where(p => InRange(p, unit, ViewRadius)))
+            // A session without a client is no viewer: it would wake and draw monsters nobody sees (World.Observable).
+            foreach (var player in near.Where(p => p.ReceivesMessages && InRange(p, unit, ViewRadius)))
             {
                 unit.Viewers.Add(player);
                 player.VisibleUnits.Add(unit);
@@ -136,8 +166,39 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
             if (!unit.Removed && player.VisibleUnits.Contains(unit)) await AfterUnitEnteredAsync(player, unit);
     }
 
+    /// <summary>
+    /// Shows a unit to every player of its map from now on, past <see cref="ViewRadius"/>: what stands far off in a scene
+    /// yet is part of what its players look at and aim at (the airship's enemy ships, 70 to 130 m off the deck; inferred:
+    /// the client's AOI rule is the server's, and its cannon can only aim at a unit it shows).
+    /// </summary>
+    public async Task ShowFromAfarAsync(WorldUnit unit)
+    {
+        loop.Shards?.TouchMap(unit.WorldScene, "world");
+        var entered = new List<GameSession>();
+        await unit.PresentationGate.WaitAsync();
+        try
+        {
+            if (unit.Removed || unit.SeenFromAfar) return;
+            unit.SeenFromAfar = true;
+            Map(unit.WorldScene).AddFar(unit);
+            List<GameSession> everyone;
+            lock (_sync) everyone = _aoi.TryGetValue(unit.WorldScene, out var aoi) ? [.. aoi.Grid.Values.SelectMany(list => list)] : [];
+            foreach (var player in everyone)
+            {
+                if (!player.ReceivesMessages || !unit.Viewers.Add(player)) continue;
+                player.VisibleUnits.Add(unit);
+                await Safe(player, () => sink.UnitsChangedAsync(player, [unit], []));
+                entered.Add(player);
+            }
+        }
+        finally { unit.PresentationGate.Release(); }
+        foreach (var player in entered)
+            if (!unit.Removed && player.VisibleUnits.Contains(unit)) await AfterUnitEnteredAsync(player, unit);
+    }
+
     public async Task RemoveUnitAsync(WorldUnit unit)
     {
+        loop.Shards?.TouchMap(unit.WorldScene, "world");
         await unit.PresentationGate.WaitAsync();
         try
         {
@@ -162,7 +223,11 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// </summary>
     public async Task MoveUnitAsync(WorldUnit unit, MovementChangeNtf movement, GameSession? except = null)
     {
+        loop.Shards?.TouchMap(unit.WorldScene, "world");
         var entered = new List<GameSession>();
+        // The spatial index follows the new position at once: area hits look units up by cell (MapInstance.Near) and must
+        // not miss one whose presentation is still waiting for the gate below.
+        if (!unit.Removed && _maps.TryGetValue(unit.WorldScene, out var current)) current.Moved(unit); // never creates a map
         await unit.PresentationGate.WaitAsync();
         try
         {
@@ -174,7 +239,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
             foreach (var player in candidates)
             {
                 bool visible = unit.Viewers.Contains(player);
-                if (!visible && InRange(player, unit, ViewRadius))
+                if (!visible && player.ReceivesMessages && InRange(player, unit, ViewRadius))
                 {
                     unit.Viewers.Add(player);
                     player.VisibleUnits.Add(unit);
@@ -208,15 +273,15 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// <summary>Units the player should see from where it stands now, compared with what it shows.</summary>
     private async Task RefreshUnitsAsync(GameSession player, List<WorldUnit> entered)
     {
-        if (!_maps.TryGetValue(player.WorldScene, out var map)) return;
+        if (!player.ReceivesMessages || !_maps.TryGetValue(player.WorldScene, out var map)) return; // no viewer without a client
         var left = new List<long>();
         // Candidates: units near the player plus the ones it shows (they may have walked away).
-        var candidates = map.Near(player.Position.X, player.Position.Z, LeaveRadius).Concat(player.VisibleUnits)
+        var candidates = map.Near(player.Position.X, player.Position.Z, LeaveRadius).Concat(player.VisibleUnits).Concat(map.Far)
             .Distinct().OrderBy(unit => unit.Uid).ToArray();
         var held = new List<WorldUnit>(candidates.Length);
         try
         {
-            // Join/Move already owns _aoiDispatch. Unit removal only takes PresentationGate, so
+            // Join/Move already hold their map's dispatch. Unit removal only takes PresentationGate, so
             // every base in this grouped 31037 reaches the client before its eventual leave.
             foreach (var unit in candidates)
             {
@@ -275,6 +340,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
 
     private static bool InRange(GameSession player, WorldUnit unit, float radius)
     {
+        if (unit.SeenFromAfar) return true;
         float dx = player.Position.X - unit.X, dz = player.Position.Z - unit.Z;
         return dx * dx + dz * dz <= radius * radius;
     }
@@ -282,35 +348,37 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// <summary>The session's player is now in its scene (after ENTITYSELF).</summary>
     public async Task JoinAsync(GameSession session, Func<bool>? current = null)
     {
+        TouchMap(session);
         var entered = new List<WorldUnit>();
-        await _aoiDispatch.WaitAsync();
+        var hold = await HoldAsync(session, joining: true);
         try { if (current?.Invoke() != false) await JoinCoreAsync(session, entered); }
-        finally { _aoiDispatch.Release(); }
+        finally { hold.Release(); }
         await AfterUnitsEnteredAsync(session, entered);
     }
 
     private async Task JoinCoreAsync(GameSession session, List<WorldUnit> entered)
     {
         List<(GameSession Viewer, GameSession Subject)> enters = [];
-        if (!_rebalancing) { _rebalancing = true; loop.Add(new Rebalancer(this)); }
+        if (!_rebalancing) { _rebalancing = true; loop.Add(AoiRebalancer); }
         lock (_sync)
         {
             RemoveLocked(session, out _);
-            session.PetActor?.AtOwner(session);
-            session.PetActor?.Viewers.Clear();
-            var members = Members(session.WorldScene);
+            session.Profile.PetActor?.AtOwner(session);
+            session.Profile.PetActor?.Viewers.Clear();
+            var aoi = AoiLocked(session.WorldScene);
             foreach (var other in ByDistance(session, NearLocked(session.WorldScene, session.Position.X, session.Position.Z)))
             {
                 if (!InRange(session, other, ViewRadius)) continue;
                 if (session.Visible.Count < session.ViewLimit && Observable(session, other)) { See(session, other); enters.Add((session, other)); }
                 if (other.Visible.Count < other.ViewLimit && Observable(other, session)) { See(other, session); enters.Add((other, session)); }
             }
-            members.Add(session);
+            aoi.Members.Add(session);
+            session.AoiMember = aoi;
             Index(session);
         }
         log.LogInformation("{Name} joins scene {Scene}; sees {Count}", session.Role?.Name, session.SceneEntry, session.Visible.Count);
         foreach (var (viewer, subject) in enters) await EnterPlayerAsync(viewer, subject);
-        if (session.PetActor is { } pet) await EnterPetAsync(session, pet);
+        if (session.Profile.PetActor is { } pet) await EnterPetAsync(session, pet);
         await RefreshUnitsAsync(session, entered);
     }
 
@@ -321,10 +389,11 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// </summary>
     public async Task ReplayViewAsync(GameSession session, Func<bool>? current = null)
     {
+        TouchMap(session);
         var units = new List<WorldUnit>();
-        await _aoiDispatch.WaitAsync();
+        var hold = await HoldAsync(session);
         try { if (current?.Invoke() != false) await ReplayViewCoreAsync(session, units); }
-        finally { _aoiDispatch.Release(); }
+        finally { hold.Release(); }
         await AfterUnitsEnteredAsync(session, units);
     }
 
@@ -334,9 +403,9 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
         PetFollowerActor? ownPet;
         lock (_sync)
         {
-            if (!_scenes.TryGetValue(session.WorldScene, out var members) || !members.Contains(session)) return;
+            if (!Joined(session)) return;
             players = [.. ByDistance(session, session.Visible)];
-            ownPet = session.PetActor is { } pet && pet.Viewers.Contains(session) ? pet : null;
+            ownPet = session.Profile.PetActor is { } pet && pet.Viewers.Contains(session) ? pet : null;
         }
         foreach (var other in players)
         {
@@ -368,9 +437,17 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// <summary>Replace the deployed actor without spawning before the owner enters the world.</summary>
     public async Task SetPetAsync(GameSession owner, PetFollowerActor? next)
     {
-        await _aoiDispatch.WaitAsync();
+        // A login's pet: the role has never joined a map, so nothing on one shows it yet (the join does).
+        lock (_sync)
+            if (owner.Owner?.State == Game.Ownership.RoleOwnerState.Loading && owner.AoiMember == null && owner.Profile.PetActor == null)
+            {
+                owner.Profile.PetActor = next;
+                return;
+            }
+        TouchMap(owner);
+        var hold = await HoldAsync(owner);
         try { await SetPetCoreAsync(owner, next); }
-        finally { _aoiDispatch.Release(); }
+        finally { hold.Release(); }
     }
 
     private async Task SetPetCoreAsync(GameSession owner, PetFollowerActor? next)
@@ -379,12 +456,12 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
         List<GameSession> oldViewers, newViewers;
         lock (_sync)
         {
-            previous = owner.PetActor;
+            previous = owner.Profile.PetActor;
             if (ReferenceEquals(previous, next)) return;
             oldViewers = previous?.Viewers.ToList() ?? [];
             previous?.Viewers.Clear();
-            owner.PetActor = next;
-            bool joined = _scenes.TryGetValue(owner.WorldScene, out var members) && members.Contains(owner);
+            owner.Profile.PetActor = next;
+            bool joined = Joined(owner);
             if (joined && next != null)
             {
                 next.AtOwner(owner);
@@ -404,7 +481,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     {
         await Safe(viewer, () => sink.EnterAsync(viewer, subject));
         foreach (var handler in PlayerEntered) await Safe(viewer, () => handler(viewer, subject));
-        if (subject.PetActor is { } pet) await EnterPetAsync(viewer, pet);
+        if (subject.Profile.PetActor is { } pet) await EnterPetAsync(viewer, pet);
     }
 
     private async Task EnterPetAsync(GameSession viewer, PetFollowerActor pet)
@@ -415,7 +492,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
 
     private async Task LeavePlayerAsync(GameSession viewer, GameSession subject)
     {
-        if (subject.PetActor is { } pet)
+        if (subject.Profile.PetActor is { } pet)
         {
             lock (_sync) pet.Viewers.Remove(viewer);
             await Safe(viewer, () => sink.PetLeaveAsync(viewer, pet));
@@ -425,41 +502,46 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
 
     public async Task MoveAsync(GameSession session, WalkReq walk, bool forceTeleport = false, MovementChangeNtf? movement = null)
     {
+        TouchMap(session);
         var entered = new List<WorldUnit>();
-        await _aoiDispatch.WaitAsync();
-        try { await MoveCoreAsync(session, walk, forceTeleport, movement, entered); }
-        finally { _aoiDispatch.Release(); }
+        var hold = await HoldAsync(session);
+        try { await MoveCoreAsync(hold.Dispatch, session, walk, forceTeleport, movement, entered); }
+        finally
+        {
+            hold.Dispatch.ForgetMoveWork();
+            hold.Release();
+        }
         await AfterUnitsEnteredAsync(session, entered);
     }
 
-    private enum Change { Enter, Move, Leave }
+    internal enum Change { Enter, Move, Leave }
 
-    private async Task MoveCoreAsync(GameSession session, WalkReq walk, bool forceTeleport, MovementChangeNtf? movement,
+    private async Task MoveCoreAsync(SceneAoi dispatch, GameSession session, WalkReq walk, bool forceTeleport, MovementChangeNtf? movement,
         List<WorldUnit> entered)
     {
         // In order: for each nearby player, its view of the mover, then the mover's view of it (an enter both ways
         // keeps the old "they enter, then I enter" order; a leave likewise). Refills of viewers that lost an edge
         // follow the removals.
-        var work = _moveWork;
+        var work = dispatch.MoveWork;
         work.Clear();
         lock (_sync)
         {
-            if (!_scenes.TryGetValue(session.WorldScene, out var members) || !members.Contains(session)) return;
-            session.PetActor?.Follow(session, walk, forceTeleport);
+            if (!Joined(session)) return;
+            session.Profile.PetActor?.Follow(session, walk, forceTeleport);
             Index(session);
             List<GameSession>? refill = null;
             const float leave2 = LeaveRadius * LeaveRadius, view2 = ViewRadius * ViewRadius;
             // 1. Existing edges: observers get the move or lose the mover; players the mover shows may leave.
-            _moveEdges.Clear();
-            _moveEdges.AddRange(session.Observers);
-            foreach (var other in _moveEdges)
+            dispatch.MoveEdges.Clear();
+            dispatch.MoveEdges.AddRange(session.Observers);
+            foreach (var other in dispatch.MoveEdges)
             {
                 if (Distance2(session, other) > leave2 || !Observable(other, session)) { Unsee(other, session); work.Add((other, session, Change.Leave)); (refill ??= []).Add(other); }
                 else work.Add((other, session, Change.Move));
             }
-            _moveEdges.Clear();
-            _moveEdges.AddRange(session.Visible);
-            foreach (var other in _moveEdges)
+            dispatch.MoveEdges.Clear();
+            dispatch.MoveEdges.AddRange(session.Visible);
+            foreach (var other in dispatch.MoveEdges)
                 if (Distance2(session, other) > leave2 || !Observable(session, other)) { Unsee(session, other); work.Add((session, other, Change.Leave)); (refill ??= []).Add(session); }
             // 2. New edges, nearest first, only where a cap still has room: a saturated crowd sorts nothing.
             bool selfRoom = session.Visible.Count < session.ViewLimit;
@@ -488,7 +570,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
         await RefreshUnitsAsync(session, entered);
         // Each viewer gets at most one of enter/move/leave about the mover, so the moves can go out as one batch
         // (serialized once) without reordering anything a single client sees.
-        var movers = _moveMovers;
+        var movers = dispatch.MoveMovers;
         movers.Clear();
         foreach (var (viewer, subject, kind) in work)
         {
@@ -506,18 +588,19 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
             {
                 log.LogDebug("AOI move fan-out from {Name} failed: {Error}", session.Role?.Name, e.Message);
             }
-            if (session.PetActor is { HasUpdate: true } movedPet)
+            if (session.Profile.PetActor is { HasUpdate: true } movedPet)
                 foreach (var viewer in movers) await Safe(viewer, () => sink.PetMoveAsync(viewer, session, movedPet, walk));
         }
-        if (session.PetActor is { HasUpdate: true } selfPet)
+        if (session.Profile.PetActor is { HasUpdate: true } selfPet)
             await Safe(session, () => sink.PetMoveAsync(session, session, selfPet, walk));
     }
 
     public async Task TurnAsync(GameSession session, float face)
     {
-        await _aoiDispatch.WaitAsync();
+        TouchMap(session);
+        var hold = await HoldAsync(session);
         try { await TurnCoreAsync(session, face); }
-        finally { _aoiDispatch.Release(); }
+        finally { hold.Release(); }
     }
 
     private async Task TurnCoreAsync(GameSession session, float face)
@@ -528,7 +611,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
         lock (_sync)
         {
             watchers = [.. session.Observers];
-            pet = session.PetActor;
+            pet = session.Profile.PetActor;
             petTurned = pet?.Turn(face) ?? false;
         }
         foreach (var viewer in watchers) await Safe(viewer, () => sink.TurnAsync(viewer, session, face));
@@ -540,9 +623,16 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// <summary>The player left the scene (disconnect, logout, role switch, map change).</summary>
     public async Task LeaveAsync(GameSession session, Func<bool>? current = null)
     {
-        await _aoiDispatch.WaitAsync();
+        // Nothing to leave on a map that is gone (a private room an earlier step closed): holding its gate would bring its
+        // AOI back, and placing it on a loop again. Without an AOI no join to it is in flight either. A role still loading
+        // (a login's first scene) has never joined its saved map, and its first join comes after this leave.
+        lock (_sync)
+            if (session.AoiMember == null && session.AoiIndexed == null
+                && (!_aoi.ContainsKey(session.WorldScene) || session.Owner?.State == Game.Ownership.RoleOwnerState.Loading)) return;
+        TouchMap(session);
+        var hold = await HoldAsync(session);
         try { if (current?.Invoke() != false) await LeaveCoreAsync(session); }
-        finally { _aoiDispatch.Release(); }
+        finally { hold.Release(); }
     }
 
     private async Task LeaveCoreAsync(GameSession session)
@@ -554,7 +644,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
         lock (_sync)
         {
             if (!RemoveLocked(session, out watchers)) return;
-            pet = session.PetActor;
+            pet = session.Profile.PetActor;
             petViewers = pet?.Viewers.ToList() ?? [];
             pet?.Viewers.Clear();
             foreach (var viewer in watchers)
@@ -575,14 +665,15 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     public async Task SetViewLimitAsync(GameSession viewer, ulong requested)
     {
         if (requested == 0) return;
-        await _aoiDispatch.WaitAsync();
+        TouchIndexed(viewer);
+        var hold = await HoldAsync(viewer);
         try
         {
             List<GameSession> dropped = [], added = [];
             lock (_sync)
             {
                 viewer.ViewLimit = (int)Math.Min(requested, (ulong)MaxViewLimit);
-                if (!_cells.ContainsKey(viewer)) return; // not in a scene yet: the join applies the cap
+                if (viewer.AoiIndexed == null) return; // not in a scene yet: the join applies the cap
                 foreach (var subject in viewer.Visible.OrderByDescending(p => Distance2(viewer, p)).ThenByDescending(Key)
                              .Take(Math.Max(0, viewer.Visible.Count - viewer.ViewLimit)).ToList())
                 { Unsee(viewer, subject); dropped.Add(subject); }
@@ -591,7 +682,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
             foreach (var subject in dropped) await LeavePlayerAsync(viewer, subject);
             foreach (var subject in added) await EnterPlayerAsync(viewer, subject);
         }
-        finally { _aoiDispatch.Release(); }
+        finally { hold.Release(); }
     }
 
     // ---- nearest-first rebalancing at the cap ----
@@ -603,23 +694,59 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     internal const int RebalanceSwapsPerPass = 10;
     /// <summary>Each viewer is revisited once a second; the viewers are spread over the 20 ticks of that second.</summary>
     private const int RebalanceSlots = 20;
-    private bool _rebalancing, _rebalanceRunning;
-    private int _rebalanceSlot;
+    private bool _rebalancing;
+    private Rebalancer? _rebalancer;
 
-    private sealed class Rebalancer(World world) : IGameTicker
+    /// <summary>The rebalancing ticker (registered with the first join).</summary>
+    internal IShardTicker AoiRebalancer => _rebalancer ??= new Rebalancer(this);
+
+    /// <summary>One loop's rebalancing (stage E1.3): its slot in the second and the maps it is still sending for.</summary>
+    private sealed class RebalancePass
     {
-        public void Tick(GameTime time)
-        {
-            int slot = world._rebalanceSlot;
-            world._rebalanceSlot = (slot + 1) % RebalanceSlots;
-            if (world._rebalanceRunning) return; // the previous slot is still sending; its viewers wait a second
-            world._rebalanceRunning = true;
-            world.TrackDetached("aoi rebalance", async () =>
+        public int Slot, Running;
+    }
+
+    private readonly ShardLocal<RebalancePass> _rebalance = new(loop, () => new());
+
+    /// <summary>Each loop rebalances the players it owns, on their maps: a crowded map on one loop no longer holds the
+    /// rebalancing of every other map.</summary>
+    private sealed class Rebalancer(World world) : IShardTicker
+    {
+        public TimeSpan Interval => TimeSpan.Zero;
+        public void Tick(GameTime time) => world.TickShards(this, time);
+        public void Tick(GameTime time, ShardView shard) => world.RebalanceShard(shard);
+    }
+
+    private void TickShards(IShardTicker ticker, GameTime time) => loop.TickShards(ticker, time);
+
+    private void RebalanceShard(ShardView shard)
+    {
+        var pass = _rebalance[shard.Shard];
+        int slot = pass.Slot;
+        pass.Slot = (slot + 1) % RebalanceSlots;
+        if (Volatile.Read(ref pass.Running) != 0) return; // the previous slot is still sending; its viewers wait a second
+        // With the split on, the world loop owns only players between maps (their views are rebuilt on the join).
+        if (shard.IsWorld && loop.Shards?.Enabled == true) return;
+        SortedDictionary<long, List<GameSession>>? candidates = null;
+        lock (_sync)
+            foreach (var viewer in shard.Players)
+                if ((int)((ulong)Key(viewer) % RebalanceSlots) == slot && !viewer.SceneLoading
+                    && viewer.AoiIndexed is { } aoi && aoi.WorldScene == viewer.WorldScene && Overfull(viewer, _ => true))
+                {
+                    candidates ??= [];
+                    if (!candidates.TryGetValue(aoi.WorldScene, out var viewers)) candidates[aoi.WorldScene] = viewers = [];
+                    viewers.Add(viewer);
+                }
+        if (candidates == null) return;
+        // Counted inside the work: a pass the loop refuses (stopping) or that fails before it starts never holds the
+        // count, so it cannot stop this loop's rebalancing for good.
+        foreach (var (scene, viewers) in candidates)
+            loop.TrackRuntimeDetached(scene, "aoi rebalance", async () =>
             {
-                try { await world.RebalanceAsync(s => (int)((ulong)Key(s) % RebalanceSlots) == slot); }
-                finally { world._rebalanceRunning = false; }
+                Interlocked.Increment(ref pass.Running);
+                try { await RebalanceSceneAsync(scene, viewers, _ => true); }
+                finally { Interlocked.Decrement(ref pass.Running); }
             });
-        }
     }
 
     /// <summary>
@@ -629,17 +756,39 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// </summary>
     internal async Task<int> RebalanceAsync(Func<GameSession, bool> include)
     {
-        await _aoiDispatch.WaitAsync();
+        // One pass over the players finds the viewers with a full view, by map; only those maps are held. Holding every
+        // map and walking every player for each one cost maps x players per tick (13x the time for 5x the players).
+        var candidates = new SortedDictionary<long, List<GameSession>>();
+        lock (_sync)
+            foreach (var aoi in _aoi.Values)
+                foreach (var viewer in aoi.Members)
+                    if (ReferenceEquals(viewer.AoiIndexed, aoi) && Overfull(viewer, include))
+                    {
+                        if (!candidates.TryGetValue(aoi.WorldScene, out var viewers)) candidates[aoi.WorldScene] = viewers = [];
+                        viewers.Add(viewer);
+                    }
+        int total = 0;
+        foreach (var (scene, viewers) in candidates) total += await RebalanceSceneAsync(scene, viewers, include);
+        return total;
+    }
+
+    private static bool Overfull(GameSession viewer, Func<GameSession, bool> include) =>
+        viewer.ReceivesMessages && viewer.Visible.Count >= viewer.ViewLimit && include(viewer);
+
+    /// <summary>One map's pass, under that map's dispatch only.</summary>
+    private async Task<int> RebalanceSceneAsync(long scene, List<GameSession> viewers, Func<GameSession, bool> include)
+    {
+        loop.Shards?.TouchMap(scene, "world");
+        var hold = await HoldSceneAsync(scene);
         try
         {
             List<(GameSession Viewer, GameSession Out, GameSession In)> swaps = [];
             lock (_sync)
             {
-                foreach (var (viewer, cell) in _cells)
-                {
-                    if (viewer.Visible.Count < viewer.ViewLimit || !include(viewer)) continue;
-                    RebalanceLocked(viewer, cell.Scene, swaps);
-                }
+                // Checked again under the hold: a viewer may have moved or seen others change while it was taken.
+                foreach (var viewer in viewers)
+                    if (viewer.AoiIndexed?.WorldScene == scene && Overfull(viewer, include))
+                        RebalanceLocked(viewer, scene, swaps);
             }
             foreach (var (viewer, gone, came) in swaps)
             {
@@ -648,7 +797,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
             }
             return swaps.Count;
         }
-        finally { _aoiDispatch.Release(); }
+        finally { hold.Release(); }
     }
 
     private void RebalanceLocked(GameSession viewer, long scene, List<(GameSession, GameSession, GameSession)> swaps)
@@ -685,9 +834,16 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
         lock (_sync) return [.. session.Observers];
     }
 
+    /// <summary>Is any player with a client on the runtime map (without copying the list, for the map tick). Sessions without
+    /// one (in-process bots) do not count: a map with only them rests like an empty one, as their units have no viewer.</summary>
+    public bool HasPlayers(long worldScene)
+    {
+        lock (_sync) return _aoi.TryGetValue(worldScene, out var aoi) && aoi.Members.Exists(member => member.ReceivesMessages);
+    }
+
     public IReadOnlyList<GameSession> PlayersIn(long sceneEntry)
     {
-        lock (_sync) return _scenes.TryGetValue(sceneEntry, out var members) ? members.ToList() : [];
+        lock (_sync) return _aoi.TryGetValue(sceneEntry, out var aoi) ? aoi.Members.ToList() : [];
     }
 
     /// <summary>Release an empty private instance and its ticker after its owner leaves.</summary>
@@ -696,22 +852,43 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
         TryRemoveInstance(instanceId);
     }
 
+    /// <summary>Stage E1 accounting for work that changes nothing before the player is on a map: a loading player (on the
+    /// world loop) is not a touch, and its map is not placed.</summary>
+    private void TouchIndexed(GameSession session)
+    {
+        if (loop.Shards is { } shards && session.AoiIndexed is { } aoi) shards.TouchMap(aoi.WorldScene, "world");
+    }
+
+    /// <summary>Stage E1 accounting (LoopShards): work changed the map of this player.</summary>
+    private void TouchMap(GameSession session)
+    {
+        if (loop.Shards is { } shards && session.SceneEntry != 0) shards.TouchMap(session.WorldScene, "world");
+    }
+
     public bool TryRemoveInstance(long instanceId)
     {
-        if (instanceId == 0 || _scenes.TryGetValue(instanceId, out var players) && players.Count != 0) return false;
-        if (_maps.TryGetValue(instanceId, out var map))
+        if (instanceId == 0) return false;
+        lock (_sync)
+            if (_aoi.TryGetValue(instanceId, out var aoi) && aoi.Members.Count != 0) return false;
+        MapInstance? map;
+        lock (_mapsSync) // the check and the removal at once: a map loop may be opening the same instance (E2)
         {
-            if (map.Units.Count != 0) return false;
-            _maps.Remove(instanceId);
-            loop.Remove(map);
+            if (_maps.TryGetValue(instanceId, out map) && map.Units.Count != 0) return false;
+            if (map != null) _maps.TryRemove(instanceId, out _);
         }
-        _scenes.Remove(instanceId);
-        _grids.Remove(instanceId);
+        if (map != null) loop.Remove(map);
+        try { MapRemoved.Invoke(instanceId); }
+        finally
+        {
+            // A failing listener must not leave the map half removed (its ticker is gone already).
+            loop.Shards?.Unplace(instanceId);
+            lock (_sync) ForgetAoiLocked(instanceId);
+        }
         return true;
     }
 
     /// <param name="watchers">The players that showed <paramref name="session"/> and must be told it left.</param>
-    private bool RemoveLocked(GameSession session, out List<GameSession> watchers)
+    private static bool RemoveLocked(GameSession session, out List<GameSession> watchers)
     {
         watchers = [.. session.Observers];
         foreach (var other in watchers) other.Visible.Remove(session);
@@ -719,16 +896,16 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
         foreach (var other in session.Visible)
         {
             other.Observers.Remove(session);
-            other.PetActor?.Viewers.Remove(session);
+            other.Profile.PetActor?.Viewers.Remove(session);
         }
         session.Visible.Clear();
         Unindex(session);
         // The client drops its units on a map change itself; just forget what this player was shown.
         foreach (var unit in session.VisibleUnits) unit.Viewers.Remove(session);
         session.VisibleUnits.Clear();
-        bool removed = false;
-        foreach (var members in _scenes.Values) removed |= members.Remove(session);
-        return removed;
+        if (session.AoiMember is not { } aoi) return false;
+        session.AoiMember = null;
+        return aoi.Members.Remove(session);
     }
 
     private static void See(GameSession viewer, GameSession subject) { viewer.Visible.Add(subject); subject.Observers.Add(viewer); }
@@ -738,8 +915,8 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     private List<GameSession> RefillLocked(GameSession viewer)
     {
         var added = new List<GameSession>();
-        if (viewer.Visible.Count >= viewer.ViewLimit || !_cells.TryGetValue(viewer, out var cell)) return added;
-        foreach (var other in ByDistance(viewer, NearLocked(cell.Scene, viewer.Position.X, viewer.Position.Z)))
+        if (viewer.Visible.Count >= viewer.ViewLimit || viewer.AoiIndexed is not { } aoi) return added;
+        foreach (var other in ByDistance(viewer, NearLocked(aoi.WorldScene, viewer.Position.X, viewer.Position.Z)))
         {
             if (viewer.Visible.Count >= viewer.ViewLimit) break;
             if (other == viewer || viewer.Visible.Contains(other) || !InRange(viewer, other, ViewRadius) || !Observable(viewer, other)) continue;
@@ -760,28 +937,34 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     private void Index(GameSession session)
     {
         long scene = session.WorldScene;
-        var (x, z) = Cell(session.Position.X, session.Position.Z);
-        if (_cells.TryGetValue(session, out var old))
+        var cell = Cell(session.Position.X, session.Position.Z);
+        if (session.AoiIndexed is { } old)
         {
-            if (old == (scene, x, z)) return;
+            if (old.WorldScene == scene && session.AoiCell == cell) return;
             Unindex(session);
         }
-        if (!_grids.TryGetValue(scene, out var grid)) _grids[scene] = grid = [];
-        if (!grid.TryGetValue((x, z), out var list)) grid[(x, z)] = list = [];
+        var aoi = AoiLocked(scene);
+        if (!aoi.Grid.TryGetValue(cell, out var list)) aoi.Grid[cell] = list = [];
         list.Add(session);
-        _cells[session] = (scene, x, z);
+        session.AoiIndexed = aoi;
+        session.AoiCell = cell;
     }
 
-    private void Unindex(GameSession session)
+    /// <summary>The map's AOI stays when its grid empties: an operation may hold its gate (World.Dispatch.cs), and
+    /// only TryRemoveInstance drops it.</summary>
+    private static void Unindex(GameSession session)
     {
-        if (!_cells.Remove(session, out var old)) return;
-        if (_grids.TryGetValue(old.Scene, out var grid) && grid.TryGetValue((old.X, old.Z), out var list))
+        if (session.AoiIndexed is not { } aoi) return;
+        session.AoiIndexed = null;
+        if (aoi.Grid.TryGetValue(session.AoiCell, out var list))
         {
             list.Remove(session);
-            if (list.Count == 0) grid.Remove((old.X, old.Z));
-            if (grid.Count == 0) _grids.Remove(old.Scene);
+            if (list.Count == 0) aoi.Grid.Remove(session.AoiCell);
         }
     }
+
+    /// <summary>The session joined the map it is on.</summary>
+    private static bool Joined(GameSession session) => session.AoiMember?.WorldScene == session.WorldScene;
 
     /// <summary>Players of the scene in the 3x3 cells around a point (a superset of everyone within the leave radius).</summary>
     /// <summary>Appends the players of a world scene within <paramref name="radius"/> of (x, z) to <paramref name="into"/>,
@@ -791,7 +974,8 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
         float r2 = radius * radius;
         lock (_sync)
         {
-            if (!_grids.TryGetValue(scene, out var grid)) return;
+            if (!_aoi.TryGetValue(scene, out var aoi)) return;
+            var grid = aoi.Grid;
             var (x0, z0) = Cell(x - radius, z - radius);
             var (x1, z1) = Cell(x + radius, z + radius);
             for (int cx = x0; cx <= x1; cx++)
@@ -807,7 +991,8 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
 
     private IEnumerable<GameSession> NearLocked(long scene, float x, float z)
     {
-        if (!_grids.TryGetValue(scene, out var grid)) yield break;
+        if (!_aoi.TryGetValue(scene, out var aoi)) yield break;
+        var grid = aoi.Grid;
         var (cx, cz) = Cell(x, z);
         for (int dx = -1; dx <= 1; dx++)
             for (int dz = -1; dz <= 1; dz++)
@@ -819,12 +1004,6 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     {
         float dx = a.Position.X - b.Position.X, dz = a.Position.Z - b.Position.Z;
         return dx * dx + dz * dz;
-    }
-
-    private List<GameSession> Members(long sceneEntry)
-    {
-        if (!_scenes.TryGetValue(sceneEntry, out var members)) _scenes[sceneEntry] = members = [];
-        return members;
     }
 
     private static bool InRange(GameSession a, GameSession b, float radius)

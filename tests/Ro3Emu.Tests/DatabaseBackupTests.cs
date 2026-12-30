@@ -238,6 +238,78 @@ public sealed class DatabaseBackupTests : IDisposable
     }
 
     [Fact]
+    public void UncompressedZeroCompressesScheduledCopiesWhileAManualCopyStaysPlainForItsCaller()
+    {
+        using var accounts = Store();
+        new RoleStore(accounts).Create("zero", 1, "Zero", 1, 1000, 1);
+        var backup = Backup(accounts, new BackupOptions { Keep = 4, Uncompressed = 0 });
+        string manual = backup.Backup();
+        Assert.True(File.Exists(manual) && !DatabaseBackup.IsCompressed(manual));
+        backup.Backup(verify: true, scheduled: true);
+        Assert.All(DatabaseBackup.Completed(backup.Directory), f => Assert.True(DatabaseBackup.IsCompressed(f)));
+        Assert.Equal(2, DatabaseBackup.Completed(backup.Directory).Count());
+    }
+
+    [Theory]
+    [InlineData(3, 30, 4, 30)]
+    [InlineData(4, 0, 4, 24 * 60)]
+    [InlineData(23, 0, 4, 5 * 60)]
+    public void AtHourWaitsForTheNextStartOfThatLocalHour(int hour, int minute, int at, int minutes) =>
+        Assert.Equal(TimeSpan.FromMinutes(minutes), DatabaseBackup.UntilHour(new DateTime(2026, 11, 28, hour, minute, 0), at));
+
+    [Fact]
+    public void ACopyThatEndsJustBeforeItsHourWaitsForTheNextDay()
+    {
+        var early = new DateTime(2026, 11, 28, 3, 59, 59, 900); // the timer woke 100 ms before 04:00
+        Assert.Equal(TimeSpan.FromDays(1) + TimeSpan.FromMilliseconds(100), DatabaseBackup.NextDailyWait(early, 4));
+        Assert.Equal(TimeSpan.FromHours(23) + TimeSpan.FromMinutes(50), DatabaseBackup.NextDailyWait(new DateTime(2026, 11, 28, 4, 10, 0), 4));
+    }
+
+    private sealed class CountRoles : DbReadPlan
+    {
+        internal override int Bytes => 64;
+        internal override string Label => "test/count-roles";
+        internal override object Execute(SqliteConnection db, SqliteTransaction tx)
+        {
+            using var command = db.CreateCommand();
+            command.Transaction = tx;
+            command.CommandText = "SELECT count(*) FROM role";
+            return Convert.ToInt32(command.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture);
+        }
+    }
+
+    /// <summary>The readers close before the writer: the last connection to close may write, so SQLite copies the WAL into
+    /// the file and removes it, and the close counts as clean.</summary>
+    [Fact]
+    public async Task ACloseAfterReadsLeavesNoWalBehind()
+    {
+        string path;
+        using (var accounts = Store())
+        {
+            new RoleStore(accounts).Create("reads", 1, "Reads", 1, 1000, 1);
+            Assert.Equal(1, await accounts.ReadAsync<int>(new CountRoles()));
+            path = accounts.DatabasePath;
+        }
+        Assert.False(new FileInfo(path + "-wal") is { Exists: true, Length: > 0 });
+        Assert.True(CleanShutdown.Consume(path));
+    }
+
+    [Fact]
+    public void ACleanCloseSkipsTheNextStartupCheckOnceAndAChangedFileIsCheckedAgain()
+    {
+        string path;
+        using (var accounts = Store()) { new RoleStore(accounts).Create("clean", 1, "Clean", 1, 1000, 1); path = accounts.DatabasePath; }
+        Assert.True(File.Exists(path + ".clean"));
+        Assert.True(CleanShutdown.Consume(path));
+        Assert.False(File.Exists(path + ".clean"));
+        Assert.False(CleanShutdown.Consume(path)); // the marker vouches for one start only
+
+        CleanShutdown.Write(path);
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(5)); // a restore or another writer changed the file
+        Assert.False(CleanShutdown.Consume(path));
+    }
+
+    [Fact]
     public void KeepAndUncompressedSetHowManyCopiesStayAndHowManyArePlain()
     {
         using var accounts = Store();
@@ -554,6 +626,21 @@ public sealed class DatabaseBackupTests : IDisposable
         SqliteConnection.ClearAllPools();
         Assert.Equal(earlier, DatabaseRestore.Restore(_dir, copy)); // a clean retry finishes it
         Assert.Equal(["Before"], RoleNames(Live));
+    }
+
+    [Fact]
+    public void BackupSizeCapPrunesOldestCopiesWhileKeepingNewestTwo()
+    {
+        using var accounts = Store();
+        var backup = Backup(accounts);
+        backup.MaxTotalBytesOverride = 1; // force pruning down to the protected newest-2 floor
+        backup.Backup();
+        backup.Backup();
+        backup.Backup();
+        backup.Backup();
+
+        var remaining = DatabaseBackup.Completed(backup.Directory).ToList();
+        Assert.Equal(2, remaining.Count);
     }
 
     public void Dispose()

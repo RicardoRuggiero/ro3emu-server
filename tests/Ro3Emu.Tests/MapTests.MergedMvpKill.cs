@@ -42,6 +42,105 @@ public sealed partial class MapTests
         }
     }
 
+    /// <summary>
+    /// Stage E1.5: an MVP's kill settles on its map's loop. Its keys (the line, the settlement, line 1's catalog row) are
+    /// that map's; the cooldown every line raises is a commutative maximum without a world key.
+    /// </summary>
+    [ClientDataFact]
+    public async Task AnMvpKillSettlesOnItsMapsLoop()
+    {
+        await _app.StopAsync(); await _app.DisposeAsync();
+        _mapLoops = 2;
+        await InitializeAsync();
+        var (alice, uid) = await ReadySoloMvpAsync();
+        await using (alice)
+        {
+            var loop = _app.Services.GetRequiredService<GameLoop>();
+            var shards = _app.Services.GetRequiredService<LoopShards>();
+            var session = _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Account == alice.Account && s.Role != null);
+            Assert.NotEqual(LoopShards.World, await loop.InvokeAsync(() => Task.FromResult(shards.ShardOf(session))));
+            await SwingWait.UntilDoneAsync(loop, session, uid);
+            await loop.InvokeAsync(() => { shards.Reset(); return Task.CompletedTask; });
+            await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1000001, TargetId = uid });
+            Assert.Equal(0, (await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+            await Next(alice, MvpService.DeadNotify, MVPDeadNotify.Parser);
+            await WaitMergedBossAsync(uid, m => m.Dead);
+            Assert.Equal(1, MergedMvpSourceCount());
+            var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(shards.Snapshot(400));
+            Assert.Equal(2, snapshot.GetProperty("mapLoops").GetInt32());
+            Assert.True(snapshot.GetProperty("touches").GetInt64() > 0);
+            // A key on the wrong scene counts as reserve-map, one without a (placed) scene as reserve-world.
+            Assert.DoesNotContain(snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}"),
+                o => o.StartsWith("reserve-world", StringComparison.Ordinal) || o.StartsWith("reserve-map", StringComparison.Ordinal));
+        }
+    }
+
+    /// <summary>Maximus7134: the participant list lives until the respawn, so a player who hit the MVP and left its map was
+    /// still rewarded. Bob's hit is recorded while he stands elsewhere; Alice's kill pays only her.</summary>
+    [ClientDataFact]
+    public async Task AnMvpKillRewardsOnlyParticipantsOnItsMap()
+    {
+        var (alice, uid) = await ReadySoloMvpAsync();
+        await using (alice)
+        {
+            await using var bob = await InWorld("Bob");
+            var loop = _app.Services.GetRequiredService<GameLoop>();
+            var sessions = _app.Services.GetRequiredService<SessionRegistry>();
+            var a = sessions.All().Single(s => s.Account == alice.Account && s.Role != null);
+            var b = sessions.All().Single(s => s.Account == bob.Account && s.Role != null);
+            await loop.InvokeAsync(async () =>
+            {
+                var boss = _app.Services.GetRequiredService<World>().AllUnits().OfType<MonsterUnit>().Single(m => m.Uid == uid);
+                Assert.NotEqual(boss.WorldScene, b.WorldScene);
+                await _app.Services.GetRequiredService<CombatService>().EventDamageRecorded.InvokeAsync(b, boss, 100);
+            });
+            await SwingWait.UntilDoneAsync(loop, a, uid);
+            await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1000001, TargetId = uid });
+            Assert.Equal(0, (await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+            var result = await Next(alice, MvpService.ResultNtf, MVPResultNtf.Parser);
+            Assert.Contains(result.Awards, x => x.Tp == MVP_AWARD_TYPE.Join);
+            // The settlement commits every participant's award obligation before any result goes out.
+            using var db = new SqliteConnection($"Data Source={Path.Combine(_dataDir, "ro3emu.db")}");
+            db.Open();
+            using var owed = db.CreateCommand();
+            owed.CommandText = "SELECT count(*) FROM mvp_award_obligation WHERE player_id=$role";
+            owed.Parameters.AddWithValue("$role", b.Role!.Id);
+            Assert.Equal(0L, (long)owed.ExecuteScalar()!);
+            Assert.DoesNotContain(bob.Inbox.Snapshot(), e => e.IsGame(MvpService.ResultNtf));
+        }
+    }
+
+    /// <summary>Stage E1.5: a boss's cast (its chant, cooldown, field and hits) is its map's work, on that map's loop.</summary>
+    [ClientDataFact]
+    public async Task ABossCastRunsOnItsMapsLoop()
+    {
+        await _app.StopAsync(); await _app.DisposeAsync();
+        _mapLoops = 2;
+        await InitializeAsync();
+        var (alice, uid) = await ReadySoloMvpAsync();
+        await using (alice)
+        {
+            var loop = _app.Services.GetRequiredService<GameLoop>();
+            var shards = _app.Services.GetRequiredService<LoopShards>();
+            var boss = MergedBoss(uid);
+            var session = _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Account == alice.Account && s.Role != null);
+            Assert.NotEqual(LoopShards.World, await loop.InvokeAsync(() => Task.FromResult(shards.ShardOf(boss.WorldScene))));
+            await loop.InvokeAsync(() => { shards.Reset(); return Task.CompletedTask; });
+            // One of Angeling's set, forced from the world's loop (as a raid trial's or a GM's cast may be).
+            int skill = boss.Template.Skills!.Skills[0].Id;
+            string said = await loop.InvokeAsync(() => Task.FromResult(
+                _app.Services.GetRequiredService<MonsterService>().GmCastBossSkill(boss, session, skill)));
+            Assert.Contains("casts", said);
+            // The cast reached the player (its target session is set as it starts).
+            await WaitMergedBossAsync(uid, m => m.BossSkills?.ActiveSession != 0);
+            long until = await loop.InvokeAsync(() => Task.FromResult(boss.BusyUntilMs));
+            await WaitMergedBossAsync(uid, _ => loop.NowMs > until);
+            var snapshot = System.Text.Json.JsonSerializer.SerializeToElement(await loop.InvokeAsync(() => Task.FromResult(shards.Snapshot(400))));
+            Assert.DoesNotContain(snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}"),
+                o => o.Contains("boss skill", StringComparison.Ordinal));
+        }
+    }
+
     [ClientDataFact]
     public async Task MergedMvpDeathCommitsEventAndOrdinaryRewardOnce()
     {
@@ -66,11 +165,11 @@ public sealed partial class MapTests
             { if (m.Uid == uid) phases.Add("published"); return Task.CompletedTask; };
             Func<MonsterUnit, Task> finalizer = m =>
             { if (m.Uid == uid) { phases.Add("finalized"); finalized.TrySetResult(); } return Task.CompletedTask; };
-            combat.EventDamageRecorded.Add(damage);
-            combat.BeforeLethalPublication.Add(eventBarrier);
-            combat.BeforeKilled.Add(rewardBarrier);
-            combat.Killed.Add(published);
-            combat.AfterLethalPublication.Add(finalizer);
+            using var damageSub = combat.EventDamageRecorded.Subscribe(damage);
+            using var eventSub = combat.BeforeLethalPublication.Subscribe(eventBarrier);
+            using var rewardSub = combat.BeforeKilled.Subscribe(rewardBarrier);
+            using var publishedSub = combat.Killed.Subscribe(published);
+            using var finalizerSub = combat.AfterLethalPublication.Subscribe(finalizer);
             try
             {
                 await SwingWait.UntilDoneAsync(_app.Services.GetRequiredService<GameLoop>(), _app.Services.GetRequiredService<SessionRegistry>().All().Single(s => s.Account == alice.Account && s.Role != null), uid);
@@ -88,11 +187,6 @@ public sealed partial class MapTests
             finally
             {
                 reward.ResolveKillForTest = null;
-                combat.EventDamageRecorded.Remove(damage);
-                combat.BeforeLethalPublication.Remove(eventBarrier);
-                combat.BeforeKilled.Remove(rewardBarrier);
-                combat.Killed.Remove(published);
-                combat.AfterLethalPublication.Remove(finalizer);
             }
         }
     }

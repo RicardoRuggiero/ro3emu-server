@@ -1,13 +1,13 @@
 using Mono.Cecil;
 using Mono.Cecil.Cil;
-using Ro3Emu.ClientTools;
+using Ro3Emu.ClientPatching;
 
 namespace Ro3Emu.Setup.Tests;
 
-/// <summary>The client's Assembly-CSharp.dll (RO3_CLIENT_DIR or D:\RO3\ROO_PC, the pristine backup first); read only.</summary>
+/// <summary>The client's Assembly-CSharp.dll (RO3_CLIENT_DIR or D:\RO3\Genesis\ROO_PC, the pristine backup first); read only.</summary>
 static class ClientDll
 {
-    static readonly string Client = Environment.GetEnvironmentVariable("RO3_CLIENT_DIR") is { Length: > 0 } dir ? dir : @"D:\RO3\ROO_PC";
+    static readonly string Client = Environment.GetEnvironmentVariable("RO3_CLIENT_DIR") is { Length: > 0 } dir ? dir : @"D:\RO3\Genesis\ROO_PC";
 
     public static readonly string? Path = new[]
     {
@@ -66,7 +66,7 @@ public class VoiceStubPatchTests
             // Init's native context login shows the walk sees GME before the patch. (Join and the auth buffer P/Invoke
             // were asserted here too, but only ever against an already patched DLL; in the original the static walk
             // does not follow their path.)
-            Assert.Contains(before, c => c.StartsWith("Obf_yyC ->"));
+            Assert.Contains(before, c => c.StartsWith("Obf_yyC ->", StringComparison.Ordinal));
         }
 
         var report = VoiceStubPatch.Patch(original.MainModule);

@@ -21,6 +21,7 @@ public sealed class TimedEventTests : IAsyncLifetime
     private readonly string _dataDir = Path.Combine(Path.GetTempPath(), "ro3emu-timed-" + Guid.NewGuid().ToString("N"));
     private readonly ManualClock _clock = new(new DateTimeOffset(2026, 10, 8, 12, 0, 0, TimeSpan.Zero));
     private WebApplication _app = null!;
+    private int _mapLoops;
     private string _http = "";
     private T Service<T>() where T : notnull => _app.Services.GetRequiredService<T>();
     private Task OnLoop(Func<Task> work) => Service<GameLoop>().InvokeAsync(work);
@@ -30,9 +31,10 @@ public sealed class TimedEventTests : IAsyncLifetime
         var (port, micro, game) = TestPorts.FreePorts();
         _app = ServerHost.Create([], o =>
         {
-            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(RepoRoot(), "data");
+            o.DataDir = _dataDir; o.GameDataDir = Path.Combine(ClientData.RepoRoot, "data");
             o.HttpPort = port; o.MicroGatePort = micro; o.GameGatePort = game;
             o.SeasonStart = "2026-10-05";
+            o.Loops.MapLoops = _mapLoops;
         }, _clock);
         SureHitRolls.Install(_app); // lethal hits are prepared; a FLEE miss would only be noise
         await _app.StartAsync();
@@ -48,7 +50,6 @@ public sealed class TimedEventTests : IAsyncLifetime
         Service<TimedBattleService>().SettlementCompletedForTest = null;
         Service<AccountStore>().BeforeOwnedCommitForTest = null;
         await _app.StopAsync(); await _app.DisposeAsync();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         try { Directory.Delete(_dataDir, true); } catch (IOException) { }
     }
 
@@ -214,7 +215,7 @@ public sealed class TimedEventTests : IAsyncLifetime
     /// The stone a "!rift" command just placed. The running round's random stones can sit on the same map point (and
     /// be any star), so a test never picks a stone by map and distance alone.
     /// </summary>
-    private async Task<TimedBattleService.RiftStone> GmRiftStoneAsync(BotClient bot, string command)
+    private async Task<RiftBattleService.RiftStone> GmRiftStoneAsync(BotClient bot, string command)
     {
         var before = await Service<GameLoop>().InvokeAsync(() =>
             Task.FromResult(Service<TimedBattleService>().RiftStones.Select(s => s.Uid).ToHashSet()));
@@ -330,7 +331,7 @@ public sealed class TimedEventTests : IAsyncLifetime
             await bot.SendGameAsync(NewActivityService.Common, request);
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.Equal(2, Service<CharacterService>().CountOf(Session(bot), 600));
-            Assert.Equal(0, Session(bot).Defense!.ContributionPoint);
+            Assert.Equal(0, Session(bot).Instances.Defense!.ContributionPoint);
             Assert.Equal(receiptsBefore, DonationReceipts());
             // The second same-role donation must wait behind the held debit and then refuse insufficient items.
             await bot.SendGameAsync(NewActivityService.Common, request);
@@ -339,7 +340,7 @@ public sealed class TimedEventTests : IAsyncLifetime
         Assert.Equal(0, (await Next(bot, NewActivityService.Common, CommonActivityRes.Parser)).Result);
         await OnLoop(() =>
         {
-            Assert.Equal(2, Session(bot).Defense!.ContributionPoint);
+            Assert.Equal(2, Session(bot).Instances.Defense!.ContributionPoint);
             Assert.Equal(0, Service<CharacterService>().CountOf(Session(bot), 600));
             return Task.CompletedTask;
         });
@@ -434,8 +435,8 @@ public sealed class TimedEventTests : IAsyncLifetime
         Assert.Equal(0, (await Next(alice, TimedBattleService.StartMatch, StartMatchResp.Parser)).Result);
         await bob.SendGameAsync(TimedBattleService.StartMatch, req);
         Assert.Equal(0, (await Next(bob, TimedBattleService.StartMatch, StartMatchResp.Parser)).Result);
-        Assert.Equal(0, Session(alice).EventFaction);
-        Assert.Equal(0, Session(bob).EventFaction);
+        Assert.Equal(0, Session(alice).Instances.EventFaction);
+        Assert.Equal(0, Session(bob).Instances.EventFaction);
         Assert.Equal(0, Session(alice).InstanceId); // Two entrants cannot trigger the exported 100/30-player queue.
         foreach (var player in new[] { alice, bob })
         {
@@ -449,10 +450,10 @@ public sealed class TimedEventTests : IAsyncLifetime
             var today = window.LocalStart;
             await OnLoop(() =>
             {
-                Session(alice).TimedBattle!.DragonCurrencyDay = today.Year * 10000L + today.Month * 100 + today.Day;
-                Session(alice).TimedBattle!.DragonCurrencyEarned = 950;
-                Session(bob).TimedBattle!.DragonScore = 80;
-                Session(bob).TimedBattle!.DragonRankScore = 80;
+                Session(alice).Instances.TimedBattle!.DragonCurrencyDay = today.Year * 10000L + today.Month * 100 + today.Day;
+                Session(alice).Instances.TimedBattle!.DragonCurrencyEarned = 950;
+                Session(bob).Instances.TimedBattle!.DragonScore = 80;
+                Session(bob).Instances.TimedBattle!.DragonRankScore = 80;
                 return Task.CompletedTask;
             });
         }
@@ -529,8 +530,8 @@ public sealed class TimedEventTests : IAsyncLifetime
             Assert.False(result.HasAborted);
             Assert.Equal(2, result.RoleStatistics.Count);
             Assert.Equal(1, result.RoleStatistics[(long)alice.Self.Uuid].Totalscore);
-            Assert.Equal(2, Session(alice).TimedBattle!.ChickenRank);
-            Assert.Equal(100, Session(alice).TimedBattle!.ChickenScore);
+            Assert.Equal(2, Session(alice).Instances.TimedBattle!.ChickenRank);
+            Assert.Equal(100, Session(alice).Instances.TimedBattle!.ChickenScore);
             Assert.Equal(100, Service<CharacterService>().CountOf(Session(alice), 7));
             Assert.Equal(100, JsonSerializer.Deserialize<TimedBattleService.State>(
                 Service<RoleStore>().LoadTimedBattle((long)alice.Self!.Uuid)!)!.ChickenScore);
@@ -642,7 +643,7 @@ public sealed class TimedEventTests : IAsyncLifetime
         await NextLethalPlayerHit(alice, cara);
         await OnLoop(() =>
         {
-            Assert.Equal(0, Session(alice).TimedBattle!.ChickenMatches);
+            Assert.Equal(0, Session(alice).Instances.TimedBattle!.ChickenMatches);
             Assert.True(Service<TimedBattleService>().CanFight(Session(bob), Session(dan)));
             return Task.CompletedTask;
         });
@@ -657,10 +658,10 @@ public sealed class TimedEventTests : IAsyncLifetime
             Assert.Equal(4, result.RoleStatistics.Count);
             Assert.Equal(2, result.TeamStatistics.MemberIds.Count);
         }
-        Assert.Equal(2, Session(alice).TimedBattle!.ChickenRank);
-        Assert.Equal(2, Session(bob).TimedBattle!.ChickenRank);
-        Assert.Equal(1, Session(cara).TimedBattle!.ChickenRank);
-        Assert.Equal(1, Session(dan).TimedBattle!.ChickenRank);
+        Assert.Equal(2, Session(alice).Instances.TimedBattle!.ChickenRank);
+        Assert.Equal(2, Session(bob).Instances.TimedBattle!.ChickenRank);
+        Assert.Equal(1, Session(cara).Instances.TimedBattle!.ChickenRank);
+        Assert.Equal(1, Session(dan).Instances.TimedBattle!.ChickenRank);
         Assert.Equal(100, Service<CharacterService>().CountOf(Session(alice), 7));
         Assert.Equal(100, Service<CharacterService>().CountOf(Session(bob), 7));
         Assert.Equal(0, Service<CharacterService>().CountOf(Session(cara), 7));
@@ -710,9 +711,9 @@ public sealed class TimedEventTests : IAsyncLifetime
             await OnLoop(() =>
             {
                 Assert.Equal(0, Service<TimedBattleService>().ActiveMatchCountForTest);
-                Assert.Equal(0, a.EventFaction);
-                Assert.Equal(0, b.EventFaction);
-                Assert.Equal(0, b.TimedBattle!.ChickenMatches);
+                Assert.Equal(0, a.Instances.EventFaction);
+                Assert.Equal(0, b.Instances.EventFaction);
+                Assert.Equal(0, b.Instances.TimedBattle!.ChickenMatches);
                 return Task.CompletedTask;
             });
             releaseB.TrySetResult();
@@ -769,13 +770,13 @@ public sealed class TimedEventTests : IAsyncLifetime
             Assert.Equal("Bob", result.RoleStatistics[bobId].BaseInfo.Name);
             Assert.Equal("Cara", result.RoleStatistics[caraId].BaseInfo.Name);
             Assert.Equal(currentCareer, result.RoleStatistics[caraId].BaseInfo.Job);
-            Assert.Equal(1, c.TimedBattle!.ChickenMatches);
+            Assert.Equal(1, c.Instances.TimedBattle!.ChickenMatches);
             Assert.Equal(100, Service<CharacterService>().CountOf(c, 7));
             Assert.NotEqual(room, c.InstanceId);
             await OnLoop(() =>
             {
                 Assert.Equal(0, Service<TimedBattleService>().ActiveMatchCountForTest);
-                Assert.Equal(0, b.EventFaction);
+                Assert.Equal(0, b.Instances.EventFaction);
                 return Task.CompletedTask;
             });
             releaseB.TrySetResult();
@@ -839,8 +840,8 @@ public sealed class TimedEventTests : IAsyncLifetime
             Assert.True(b.Attachment!.Cancelled);
             release.TrySetResult();
             await commitEntered.Task.WaitAsync(TimeSpan.FromSeconds(8));
-            Assert.Equal(0, a.TimedBattle!.ChickenMatches);
-            Assert.Equal(0, b.TimedBattle!.ChickenMatches);
+            Assert.Equal(0, a.Instances.TimedBattle!.ChickenMatches);
+            Assert.Equal(0, b.Instances.TimedBattle!.ChickenMatches);
             Assert.Equal(0, Service<CharacterService>().CountOf(a, 7));
             Assert.Equal(0, CountRows(receiptCount));
             Assert.Equal(0, CountRows(obligationCount));
@@ -916,7 +917,7 @@ public sealed class TimedEventTests : IAsyncLifetime
         Assert.Equal(0, (await Next(member, TeamService.TeamInviteeResp, InviteeRespResp.Parser)).Result);
     }
 
-    private static async Task<int> RiftEnterAsync(BotClient bot, TimedBattleService.RiftStone stone)
+    private static async Task<int> RiftEnterAsync(BotClient bot, RiftBattleService.RiftStone stone)
     {
         // The client names the stone by its unit uid (LC_SceneManagerNew.SendEnterDungeonWithOnePieceData).
         await bot.SendGameAsync(DungeonService.Enter, new EnterDungeonReq
@@ -928,7 +929,7 @@ public sealed class TimedEventTests : IAsyncLifetime
     }
 
     /// <summary>The leader's 30400, every member's 42033 + 30406, then everyone loads the one room.</summary>
-    private async Task<long> RiftFightAsync(TimedBattleService.RiftStone stone, BotClient leader, params BotClient[] others)
+    private async Task<long> RiftFightAsync(RiftBattleService.RiftStone stone, BotClient leader, params BotClient[] others)
     {
         Assert.Equal(0, await RiftEnterAsync(leader, stone));
         foreach (var member in others)
@@ -992,8 +993,145 @@ public sealed class TimedEventTests : IAsyncLifetime
         Session(bot).Synced.GetValueOrDefault(LifeJobService.RestrictSync) is DBRestrictInfo synced
             && synced.RestrictCount.TryGetValue(1020, out var info) ? info.Count : -1));
 
-    private Task<TimedBattleService.RiftStone[]> RiftStonesAsync() => Service<GameLoop>().InvokeAsync(() =>
+    /// <summary>Up to <paramref name="tries"/> checks 20 ms apart, until <paramref name="done"/> holds.</summary>
+    private static async Task PollAsync(Func<Task<bool>> done, int tries = 200)
+    {
+        for (int i = 0; i < tries && !await done(); i++) await Task.Delay(20);
+    }
+
+    private Task<RiftBattleService.RiftStone[]> RiftStonesAsync() => Service<GameLoop>().InvokeAsync(() =>
         Task.FromResult(Service<TimedBattleService>().RiftStones.ToArray()));
+
+    [ClientDataFact]
+    public async Task RiftMemberDisconnectDuringLoadingDoesNotEndOtherMembersRun()
+    {
+        var bots = await RiftPlayersAsync("Ada", "Ben", "Cid");
+        await using var ada = bots[0];
+        await using var ben = bots[1];
+        await using var cid = bots[2];
+        var stone = await GmRiftStoneAsync(ada, "!rift 1 Cat");
+        await RiftPartyAsync(ada, ben, cid);
+        Assert.Equal(0, await RiftEnterAsync(ada, stone));
+        foreach (var member in new[] { ben, cid })
+        {
+            await Next(member, DungeonService.ReadyQueue, TeamEnterReadyQueueNotify.Parser, n => !n.Cancel);
+            await member.SendGameAsync(DungeonService.Confirm, new ConfirmTeamDungeonReq { IsAgree = true });
+            Assert.Equal(0, (await Next(member, DungeonService.Confirm, ConfirmTeamDungeonRsp.Parser)).Result);
+        }
+        long instance = 0;
+        foreach (var member in bots)
+        {
+            var change = await Next(member, MsgId.SwitchSceneLine, SwitchSceneLineResp.Parser, s => s.SceneEntry == stone.Scene);
+            Assert.True(instance == 0 || instance == change.SceneID);
+            instance = change.SceneID;
+        }
+        await OnLoop(() => Service<TimedBattleService>().LeaveRoleAsync(Session(cid)));
+        foreach (var member in new[] { ada, ben })
+        {
+            await member.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = stone.Scene });
+            Assert.Equal(0, (await Next(member, MsgId.SceneLoaded, SceneLoadedResp.Parser, s => s.SceneId == stone.Scene)).Result);
+            var info = await Next(member, DungeonService.BaseInfo, DungeonBaseInfoNotify.Parser, s => s.DungeonId == instance);
+            Assert.Equal(1, info.StageModuleData.MapState);
+        }
+    }
+
+    [ClientDataFact]
+    public async Task RiftMemberReconnectsDuringSceneLoadingAndJoinsTheSameFight()
+    {
+        var bots = await RiftPlayersAsync("Ada", "Ben", "Cid");
+        await using var ada = bots[0];
+        await using var ben = bots[1];
+        await using var cid = bots[2];
+        Assert.True(await cid.CompleteGateAuthAsync());
+        var stone = await GmRiftStoneAsync(ada, "!rift 1 Cat");
+        await RiftPartyAsync(ada, ben, cid);
+        Assert.Equal(0, await RiftEnterAsync(ada, stone));
+        foreach (var member in new[] { ben, cid })
+        {
+            await Next(member, DungeonService.ReadyQueue, TeamEnterReadyQueueNotify.Parser, n => !n.Cancel);
+            await member.SendGameAsync(DungeonService.Confirm, new ConfirmTeamDungeonReq { IsAgree = true });
+            Assert.Equal(0, (await Next(member, DungeonService.Confirm, ConfirmTeamDungeonRsp.Parser)).Result);
+        }
+        long instance = 0;
+        foreach (var member in bots)
+        {
+            var change = await Next(member, MsgId.SwitchSceneLine, SwitchSceneLineResp.Parser, s => s.SceneEntry == stone.Scene);
+            Assert.True(instance == 0 || instance == change.SceneID);
+            instance = change.SceneID;
+        }
+        var session = Session(cid);
+        await cid.DropGameAsync(BotDrop.Abrupt);
+        bool grace = false;
+        await PollAsync(async () =>
+        {
+            await OnLoop(() => { grace = Service<ReconnectService>().TicketOf(session)?.GraceUntil != null; return Task.CompletedTask; });
+            return grace;
+        }, tries: 400);
+        Assert.True(grace, "The dropped member did not enter reconnect grace.");
+        foreach (var member in new[] { ada, ben })
+        {
+            await member.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = stone.Scene });
+            Assert.Equal(0, (await Next(member, MsgId.SceneLoaded, SceneLoadedResp.Parser, s => s.SceneId == stone.Scene)).Result);
+            await Next(member, DungeonService.BaseInfo, DungeonBaseInfoNotify.Parser, s => s.DungeonId == instance);
+        }
+        var reconnect = await cid.ReconnectGameAsync(expectResync: false);
+        Assert.Equal(Phonest.Proto.ConnectServerResp.Types.RespType.Reconnected, reconnect.Result);
+        Assert.NotNull(reconnect.Login);
+        Assert.Equal(stone.Scene, reconnect.Login.SceneId);
+        await cid.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = stone.Scene });
+        Assert.Equal(0, (await Next(cid, MsgId.SceneLoaded, SceneLoadedResp.Parser, s => s.SceneId == stone.Scene)).Result);
+        await Next(cid, DungeonService.BaseInfo, DungeonBaseInfoNotify.Parser, s => s.DungeonId == instance);
+        await OnLoop(() => { Assert.Equal(instance, session.InstanceId); return Task.CompletedTask; });
+    }
+
+    [ClientDataFact]
+    public async Task RiftOneDelayedSceneAcknowledgementDoesNotBlockOtherMembers()
+    {
+        var bots = await RiftPlayersAsync("Ada", "Ben", "Cid");
+        await using var ada = bots[0];
+        await using var ben = bots[1];
+        await using var cid = bots[2];
+        var stone = await GmRiftStoneAsync(ada, "!rift 1 Cat");
+        await RiftPartyAsync(ada, ben, cid);
+        Assert.Equal(0, await RiftEnterAsync(ada, stone));
+        foreach (var member in new[] { ben, cid })
+        {
+            await Next(member, DungeonService.ReadyQueue, TeamEnterReadyQueueNotify.Parser, n => !n.Cancel);
+            await member.SendGameAsync(DungeonService.Confirm, new ConfirmTeamDungeonReq { IsAgree = true });
+            Assert.Equal(0, (await Next(member, DungeonService.Confirm, ConfirmTeamDungeonRsp.Parser)).Result);
+        }
+
+        long instance = 0;
+        foreach (var member in bots)
+        {
+            var switched = await Next(member, MsgId.SwitchSceneLine, SwitchSceneLineResp.Parser, s => s.SceneEntry == stone.Scene);
+            Assert.True(instance == 0 || instance == switched.SceneID);
+            instance = switched.SceneID;
+        }
+        foreach (var member in new[] { ada, ben })
+        {
+            await member.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = stone.Scene });
+            Assert.Equal(0, (await Next(member, MsgId.SceneLoaded, SceneLoadedResp.Parser)).Result);
+            await Next(member, DungeonService.BaseInfo, DungeonBaseInfoNotify.Parser, info => info.DungeonId == instance);
+        }
+        await OnLoop(() =>
+        {
+            Assert.True(Session(cid).SceneLoading);
+            Assert.Equal(instance, Session(cid).InstanceId);
+            Assert.Equal(instance, Session(ada).InstanceId);
+            Assert.Equal(instance, Session(ben).InstanceId);
+            return Task.CompletedTask;
+        });
+        _clock.Set(_clock.GetUtcNow().AddSeconds(3).ToUnixTimeSeconds());
+        await cid.SendGameAsync(MsgId.SceneLoaded, new SceneLoadedReq { SceneId = stone.Scene });
+        Assert.Equal(0, (await Next(cid, MsgId.SceneLoaded, SceneLoadedResp.Parser)).Result);
+        await Next(cid, DungeonService.BaseInfo, DungeonBaseInfoNotify.Parser, info => info.DungeonId == instance);
+        await OnLoop(() =>
+        {
+            Assert.All(bots, member => Assert.Equal(instance, Session(member).InstanceId));
+            return Task.CompletedTask;
+        });
+    }
 
     [ClientDataFact]
     public async Task RiftPartyOfThreeEntersOneRoomAndEachMemberIsPaidAgainstItsOwnCounts()
@@ -1027,10 +1165,10 @@ public sealed class TimedEventTests : IAsyncLifetime
         long week = day - ((int)DateOnly.FromDayNumber((int)day).DayOfWeek + 6) % 7;
         await OnLoop(() =>
         {
-            var exhausted = Session(cid).TimedBattle!;
+            var exhausted = Session(cid).Instances.TimedBattle!;
             exhausted.OnePieceExtraDay = day;
             exhausted.OnePieceExtraUsed = 10;
-            var capped = Session(ben).TimedBattle!;
+            var capped = Session(ben).Instances.TimedBattle!;
             capped.OnePieceWeek = week;
             capped.OnePieceWeekItems[1302002] = 5;
             return Task.CompletedTask;
@@ -1044,14 +1182,15 @@ public sealed class TimedEventTests : IAsyncLifetime
         var results = new List<DungeonResNotify>();
         foreach (var bot in bots) results.Add(await Next(bot, DungeonService.Result, DungeonResNotify.Parser));
         Assert.All(results, r => Assert.Equal((DungeonRes)1, r.Res));
-        // OnePieceMonsterConfig[16100001]: award 9101 (10000 Minted Coin), extra 9201 (gift box + chest).
-        Assert.All(results, r => Assert.Equal((2, 10000), (r.Data.OnePieceData.BaseReward.Single().ItemEntry,
+        // OnePieceMonsterConfig[16100001]: award 9101 (30000 Minted Coin), extra 9201 (gift box + chest + Totem Fragments).
+        Assert.All(results, r => Assert.Equal((2, 30000), (r.Data.OnePieceData.BaseReward.Single().ItemEntry,
             r.Data.OnePieceData.BaseReward.Single().Stack)));
-        Assert.Equal([1302002, 1302000], [.. results[0].Data.OnePieceData.ExtraReward.Select(i => i.ItemEntry)]);
-        Assert.Equal([1302000], [.. results[1].Data.OnePieceData.ExtraReward.Select(i => i.ItemEntry)]);
+        // 1256007 (Totem Fragment, since client 2026.11.24.1) has no AwardRestricConfig row: no weekly limit.
+        Assert.Equal([1302002, 1302000, 1256007], [.. results[0].Data.OnePieceData.ExtraReward.Select(i => i.ItemEntry)]);
+        Assert.Equal([1302000, 1256007], [.. results[1].Data.OnePieceData.ExtraReward.Select(i => i.ItemEntry)]);
         Assert.Empty(results[2].Data.OnePieceData.ExtraReward); // UIWords 68002: no additional rewards
         for (int i = 0; i < bots.Length; i++)
-            Assert.Equal(coins[i] + 10000, Service<CharacterService>().CountOf(Session(bots[i]), 2));
+            Assert.Equal(coins[i] + 30000, Service<CharacterService>().CountOf(Session(bots[i]), 2));
         Assert.Equal(1, Service<CharacterService>().CountOf(Session(ada), 1302002));
         Assert.Equal(1, Service<CharacterService>().CountOf(Session(ada), 1302000));
         Assert.Equal(0, Service<CharacterService>().CountOf(Session(ben), 1302002));
@@ -1082,6 +1221,53 @@ public sealed class TimedEventTests : IAsyncLifetime
         await ada.SendGameAsync(TimedBattleService.OnePieceInfo, new HiddenTreasureRoundInfoReq());
         vault = await Next(ada, TimedBattleService.OnePieceInfo, HiddenTreasureRoundInfoResp.Parser);
         Assert.All(vault.ItemInfo, i => Assert.Equal(0, i.CurGainCount));
+    }
+
+    /// <summary>
+    /// A Rift run with the map loops split (stage E1): the leader's entry admits the realm on the world's loop, the room's
+    /// boss and its wipe timer are the room's map loop's, and the settlement reserves the run there. Nothing crosses a loop
+    /// but the test's own reach into the room.
+    /// </summary>
+    [ClientDataFact]
+    public async Task ARiftRunEntersOnTheWorldsLoopAndSettlesOnItsRoomsLoop()
+    {
+        await _app.StopAsync(); await _app.DisposeAsync();
+        _mapLoops = 2;
+        await InitializeAsync();
+        var bots = await RiftPlayersAsync("Hal", "Ivy", "Jo");
+        await using var hal = bots[0];
+        await using var ivy = bots[1];
+        await using var jo = bots[2];
+        await RiftPartyAsync(hal, ivy, jo);
+        var shards = Service<LoopShards>();
+        var stone = await GmRiftStoneAsync(hal, "!rift 1 Cat");
+        await OnLoop(() => { shards.Reset(); return Task.CompletedTask; });
+        long instance = await RiftFightAsync(stone, hal, ivy, jo);
+        await OnLoop(() =>
+        {
+            // The room and the field the party came from are on different map loops.
+            Assert.NotEqual(shards.ShardOf(10110), shards.ShardOf(Session(hal)));
+            return Task.CompletedTask;
+        });
+        await RiftKillAsync(ivy, await RiftBossAsync(instance, 16000001));
+        foreach (var bot in bots) Assert.Equal((DungeonRes)1, (await Next(bot, DungeonService.Result, DungeonResNotify.Parser)).Res);
+        foreach (var bot in bots) await RiftBackAsync(bot);
+
+        // A second run lost by a wipe: the wipe's timer settles on the room's loop.
+        var second = await GmRiftStoneAsync(hal, "!rift 1 Cat");
+        instance = await RiftFightAsync(second, hal, ivy, jo);
+        await RiftBossAsync(instance, 16000001);
+        foreach (var bot in bots) // dealt on the room's loop, as a monster's hit is
+            await OnLoop(() => shards.RunAsync(shards.ShardOf(Session(bot)),
+                () => Service<CombatService>().EnvironmentDamageAsync(Session(bot), 10_000_000)));
+        foreach (var bot in bots)
+            Assert.Equal((DungeonRes)2, DungeonResNotify.Parser.ParseFrom((await bot.Inbox.WaitAsync(e => e.IsGame(DungeonService.Result)
+                && DungeonResNotify.Parser.ParseFrom(e.Body).Res == (DungeonRes)2, TimeSpan.FromSeconds(10))).Body).Res);
+        foreach (var bot in bots) await RiftBackAsync(bot);
+        var snapshot = JsonSerializer.SerializeToElement(shards.Snapshot(400));
+        Assert.Equal(2, snapshot.GetProperty("mapLoops").GetInt32());
+        var origins = snapshot.GetProperty("byOrigin").EnumerateObject().Select(o => $"{o.Name}={o.Value}").ToList();
+        Assert.DoesNotContain(origins, o => !o.Contains(" TimedEventTests.", StringComparison.Ordinal));
     }
 
     [ClientDataFact]
@@ -1139,7 +1325,7 @@ public sealed class TimedEventTests : IAsyncLifetime
                 if (dead) await Task.Delay(20);
             }
             Assert.False(dead);
-            Assert.Equal(0, Session(bot).TimedBattle!.OnePieceExtraUsed); // a loss pays nothing
+            Assert.Equal(0, Session(bot).Instances.TimedBattle!.OnePieceExtraUsed); // a loss pays nothing
         }
         Assert.Null((await RiftStonesAsync()).Single(s => s.Uid == stone.Uid).Challenger);
         await gus.SendGameAsync(SceneService.NpcInteraction, new NpcInteractionReq { NpcUid = stone.Uid, InteractionId = 161000011 });
@@ -1151,7 +1337,7 @@ public sealed class TimedEventTests : IAsyncLifetime
     {
         await using var bot = await InWorld("Rhea");
         await Gm(bot, "!lvl 99");
-        TimedBattleService.RiftStone[] round = [];
+        RiftBattleService.RiftStone[] round = [];
         for (int i = 0; i < 200 && round.Length == 0; i++)
         {
             round = await RiftStonesAsync();
@@ -1162,8 +1348,25 @@ public sealed class TimedEventTests : IAsyncLifetime
         Assert.All(round, s => Assert.InRange(s.Star, 1, 6));
         Assert.True(round.Count(s => s.Star == 6) <= 5);
 
+        var world = Service<WorldData>();
+        foreach (var spawn in round)
+        {
+            var at = spawn.Point;
+            Assert.Equal(at.Y, world.Map(spawn.Map)!.Nav!.WalkHeight(at.X, at.Z, at.Y));
+        }
+
         await WarpRiftMapAsync(bot);
+        // The walkable surface rises across the GM command's two-unit offset on this East Gate slope.
+        await Gm(bot, "!jump 322 295");
         var stone = await GmRiftStoneAsync(bot, "!rift 3 Gryphon");
+        var nav = world.Map(stone.Map)!.Nav!;
+        Assert.NotEqual(nav.WalkHeight(322, 295, stone.Point.Y), nav.WalkHeight(324, 295, stone.Point.Y));
+        var appeared = await Next(bot, GameAoiSink.SyncAoiView, AoIViewChangeData.Parser,
+            v => v.Bases.Any(b => b.Uuid == (ulong)stone.Uid));
+        var pos = appeared.Bases.Single(b => b.Uuid == (ulong)stone.Uid).MovementInfo.Pos;
+        Assert.Equal((324f, 295f), (pos.X, pos.Z));
+        Assert.Equal(nav.WalkHeight(pos.X, pos.Z, stone.Point.Y), pos.Y);
+        Assert.Equal(stone.Point.Y, pos.Y);
         Assert.Equal((10110L, 3, 3200201L), (stone.Map, stone.Star, stone.Scene));
         Assert.Equal(16000008, stone.Boss); // the third Gryphon (stars 1-5 are 16000006-16000010)
         // GM test aid: a one-member party may challenge (the data asks for 3-5).
@@ -1180,8 +1383,8 @@ public sealed class TimedEventTests : IAsyncLifetime
         var result = await Next(bot, DungeonService.Result, DungeonResNotify.Parser);
         Assert.Equal((DungeonRes)1, result.Res);
         Assert.Equal(3, result.Data.OnePieceData.BossLevel);
-        // OnePieceMonsterConfig[16100003]: award 9103 (30000 Minted Coin), extra 9203 (gift box + 3 chests).
-        Assert.Equal(coinBefore + 30000, Service<CharacterService>().CountOf(Session(bot), 2));
+        // OnePieceMonsterConfig[16100003]: award 9103 (90000 Minted Coin), extra 9203 (gift box + 3 chests + Totem Fragments).
+        Assert.Equal(coinBefore + 90000, Service<CharacterService>().CountOf(Session(bot), 2));
         Assert.Equal(3, Service<CharacterService>().CountOf(Session(bot), 1302000));
         Assert.Equal(1, Service<CharacterService>().CountOf(Session(bot), 1302002));
         // A cleared stone is gone: it cannot be fought (or paid) twice.
@@ -1193,7 +1396,7 @@ public sealed class TimedEventTests : IAsyncLifetime
     {
         await using var bot = await InWorld("Ivo");
         await Gm(bot, "!lvl 99");
-        for (int i = 0; i < 200 && (await RiftStonesAsync()).Length == 0; i++) await Task.Delay(20);
+        await PollAsync(async () => (await RiftStonesAsync()).Length > 0);
         await WarpRiftMapAsync(bot);
         await Gm(bot, "!rift party 1");
         await RiftPartyAsync(bot);
@@ -1223,10 +1426,10 @@ public sealed class TimedEventTests : IAsyncLifetime
         // A new round whose window closes with stones left says nothing.
         await Gm(bot, "!rift new");
         _clock.Set(_clock.GetUtcNow().AddSeconds(1).ToUnixTimeSeconds()); // the ticker runs once per clock second
-        for (int i = 0; i < 200 && (await RiftStonesAsync()).Length == 0; i++) await Task.Delay(20);
+        await PollAsync(async () => (await RiftStonesAsync()).Length > 0);
         Assert.NotEmpty(await RiftStonesAsync());
         _clock.Set(new DateTimeOffset(2026, 10, 8, 20, 30, 0, TimeSpan.Zero).ToUnixTimeSeconds()); // 22:30 CEST
-        for (int i = 0; i < 200 && (await RiftStonesAsync()).Length > 0; i++) await Task.Delay(20);
+        await PollAsync(async () => (await RiftStonesAsync()).Length == 0);
         Assert.Empty(await RiftStonesAsync());
         await Task.Delay(500);
         Assert.Equal(1, Resolved());
@@ -1238,12 +1441,5 @@ public sealed class TimedEventTests : IAsyncLifetime
         public override DateTimeOffset GetUtcNow() => DateTimeOffset.FromUnixTimeSeconds(Interlocked.Read(ref _seconds));
         public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.FindSystemTimeZoneById("Central European Standard Time");
         public void Set(long value) => Interlocked.Exchange(ref _seconds, value);
-    }
-
-    private static string RepoRoot()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null && !Directory.Exists(Path.Combine(dir.FullName, "data", "config"))) dir = dir.Parent;
-        return dir?.FullName ?? throw new DirectoryNotFoundException("data/config");
     }
 }

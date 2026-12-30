@@ -1,38 +1,79 @@
-#pragma warning disable CS1998 // arms that only send or return keep the uniform async shape
-using Google.Protobuf;
 using Romsg;
+using Ro3Emu.Server.Game.Messaging;
 
 namespace Ro3Emu.Server.Game;
 
 /// <summary>The world around the role: scenes, combat targets, MVPs, world interaction, revival and the territory war.</summary>
-public sealed class WorldMessages(Maps.World world, CombatService combat, SceneService scene, MvpService mvps, TowerService tower, DungeonService dungeons, WorldCoreService worldCore, WorldCommonService common, WorldInteractionService interaction, TimedBattleService timedBattles, FestivalService festival, GuildHomeService guildHome, DraculaWeddingService dracula, TrainingService training, TerritoryWarsService territory, TerritoryEscortService escort, GuildLeagueService league, CasualBattleService casual) : Messaging.IMessageModule
+public sealed class WorldMessages(
+    Maps.World world,
+    CombatService combat,
+    SceneService scene,
+    MvpService mvps,
+    TowerService tower,
+    DungeonService dungeons,
+    WorldCoreService worldCore,
+    WorldCommonService common,
+    WorldInteractionService interaction,
+    TimedBattleService timedBattles,
+    FestivalService festival,
+    GuildHomeService guildHome,
+    DraculaWeddingService dracula,
+    TrainingService training,
+    TerritoryWarsService territory,
+    TerritoryEscortService escort,
+    GuildLeagueService league,
+    CasualBattleService casual) : IMessageModule
 {
     private const uint ChangeViewCfg = 30007, SyncMiniMapStatus = 31043, SceneGetLineInfo = 70009;
+    private const string ReliveOrigin = "dispatcher/31013";
 
-    public void Map(Messaging.MessageRoutes routes)
+    /// <summary>
+    /// 31013. A revive changes this role (HP/SP, its totem passives, a move in its own map) and, in a dungeon, its
+    /// attempt's revive count, which item and skill revives change under the role too (#484). The special branches
+    /// only read their room's or battle's death record, whose writers hold this role's key or the realm on the world's
+    /// loop, so the revive takes the role's admission on its map loop (stage E1.5). (E2: the territory battle's
+    /// DeadUntil is the world's state read here.)
+    /// </summary>
+    private async Task ReliveAsync(GameSession session, EntityReliveReq req)
     {
-        routes.AdmitEconomic(id => id is MvpService.BriefInfo or MvpService.AwardNum or MvpService.ReportRank);
+        if (session.Owners is not { } owners) { await ReliveCoreAsync(session, req); return; }
+        if (session.Role is not { } role) return;
+        await owners.RunSessionAsync(ReliveOrigin, [Ownership.ReservationKey.Role(role.Id)], session, () => ReliveCoreAsync(session, req));
+    }
+
+    private async Task ReliveCoreAsync(GameSession session, EntityReliveReq req)
+    {
+        if (await timedBattles.TryRefuseReliveAsync(session)) return; // Survivor Battle revives with 82661
+        if (await territory.ReviveAsync(session, req, combat)) return;
+        if (await league.ReviveAsync(session)) return;
+        if (await casual.ReviveAsync(session, req, combat)) return;
+        if (session.DungeonAttempt != null) await dungeons.ReviveAsync(session, req);
+        else await combat.ReviveAsync(session, req);
+    }
+
+    public void Map(MessageRoutes routes)
+    {
+        MapInterceptors(routes);
+        MapWorldCore(routes);
+        MapDungeonsAndCombat(routes);
+    }
+
+    private void MapInterceptors(MessageRoutes routes)
+    {
         routes.AdmitEconomic(id => TerritoryWarsService.IsOwnerRequest(id) || TerritoryEscortService.IsOwnerRequest(id));
         routes.AdmitEconomic(territory.IsSharedOwnerRequest);
         routes.AdmitEconomic(escort.IsSharedOwnerRequest);
-        // Target lock is a session field and in-scene teleport moves the sender; a portal hop as Realm waited up to 3.4 s.
-        routes.AdmitRole(id => id is MsgId.ChangeFace or CombatService.LockEnemy or SceneService.SceneTeleport);
-        routes.AdmitRole(id => id is WorldInteractionService.Action or WorldInteractionService.SeatChange
-            or WorldInteractionService.VehicleSync);
-        routes.AdmitRole(id => id is WorldCoreService.ReliveItem); // owns the role payment and the exclusive revive claim
-        // The chat typing state changes only the sender's own unit custom data, shown to its viewers.
-        routes.AdmitRole(id => id is WorldCoreService.TypeDown);
 
         // Siege, territory battle and an ordinary dungeon answer the same statistics requests; escort cargo and
         // territory pickups are NPCs behind the ordinary interaction.
         static bool DungeonStatistics(uint id) => id is 30106 or 30110 or 30114 or 30116 or 30117;
         static bool NpcInteraction(uint id) => id == SceneService.NpcInteraction;
-        routes.Intercept("territory", TerritoryWarsService.IsOwnerRequest, territory.HandleAsync);
-        routes.Intercept("escort", TerritoryEscortService.IsOwnerRequest, escort.HandleAsync);
+        routes.Intercept("territory", TerritoryWarsService.IsOwnerRequest, territory.HandleOnWorldAsync);
+        routes.Intercept("escort", TerritoryEscortService.IsOwnerRequest, escort.HandleOnWorldAsync);
         routes.Intercept("territory/siege", DungeonStatistics, territory.SiegeSharedAsync);
         routes.Intercept("guildLeague", DungeonStatistics, league.StatisticsAsync);
         routes.Intercept("territory/battle", DungeonStatistics, territory.SharedAsync);
-        routes.Intercept("escort/actors", id => id is 32287 || NpcInteraction(id), escort.HandleSharedAsync); // guild goods, cargo NPCs
+        routes.Intercept("escort/actors", id => id is 32287 || NpcInteraction(id), escort.HandleSharedOnWorldAsync); // guild goods, cargo NPCs
         routes.Intercept("territory/world", NpcInteraction, territory.WorldSharedAsync);
         // A siege cannon is an NPC of the siege room; its operator's buttons are 32703.
         routes.Intercept("territory/cannon", id => NpcInteraction(id) || id == WorldInteractionService.Action,
@@ -47,126 +88,57 @@ public sealed class WorldMessages(Maps.World world, CombatService combat, SceneS
         // A war vehicle is an NPC of the siege room too; its riders' buttons, seat changes and facing follow it.
         routes.Intercept("territory/vehicle", id => NpcInteraction(id) || id is WorldInteractionService.Action
             or WorldInteractionService.SeatChange or WorldInteractionService.VehicleSync, territory.VehicleSharedAsync);
+    }
 
-        routes.Map(1031, "common", async (session, msgId, body) =>
+    private void MapWorldCore(MessageRoutes routes)
+    {
+        routes.Map<GMCommandTransmitReq>(WorldCommonService.GmTransmit, "common", RouteAdmission.Default, common.TransmitAsync);
+        routes.Map<InspectCommandReq>(WorldCommonService.Inspect, "common", RouteAdmission.Role, common.InspectAsync);
+        routes.Map(WorldCommonService.OnlineStatusHeart, "common", RouteAdmission.Role, common.OnlineHeartAsync);
+        routes.Map<GMProcReq>(WorldCommonService.LegacyGmProc, "common", RouteAdmission.Role, common.LegacyProcAsync);
+        routes.Map<UseInteractActionReq>(WorldInteractionService.Action, "interaction", RouteAdmission.Role, interaction.UseActionAsync);
+        routes.Map<ChangeVehicleSeatReq>(WorldInteractionService.SeatChange, "interaction", RouteAdmission.Role, interaction.ChangeSeatAsync);
+        routes.Map<SyncVehicleReq>(WorldInteractionService.VehicleSync, "interaction", RouteAdmission.Role, interaction.SyncVehicleAsync);
+        routes.Map<GetPlayerInSceneDetailReq>(WorldCoreService.PlayerDetail, "worldCore", RouteAdmission.Role, worldCore.DetailAsync);
+        routes.Map<SceneQueuingReq>(WorldCoreService.SceneQueue, "worldCore", RouteAdmission.Role, worldCore.QueueAsync);
+        routes.Map<SceneQueuingCancel>(WorldCoreService.QueueCancel, "worldCore", RouteAdmission.Role, worldCore.CancelQueueAsync);
+        routes.Map<QueryCurrentNpcReq>(WorldCoreService.QueryNpc, "worldCore", RouteAdmission.Role, worldCore.QueryNpcAsync);
+        routes.Map<SyncAoIUnviewReq>(WorldCoreService.AoiUnview, "worldCore", RouteAdmission.Role, worldCore.UnviewAsync);
+        routes.Map<MonitorCustomDataReq>(WorldCoreService.MonitorCustom, "worldCore", RouteAdmission.Role, worldCore.MonitorAsync);
+        routes.Map<ScenePerformaceWatchReq>(WorldCoreService.PerformanceWatch, "worldCore", RouteAdmission.Role, worldCore.WatchAsync);
+        routes.Map<StuckEscapeReq>(WorldCoreService.StuckEscape, "worldCore", RouteAdmission.Role, worldCore.EscapeAsync);
+        routes.Map(WorldCoreService.RecoverLeave, "worldCore", RouteAdmission.Role, worldCore.RecoverAsync);
+        routes.Map<EntityReliveHelpReq>(WorldCoreService.ReliveHelp, "worldCore", RouteAdmission.Role, worldCore.HelpAsync);
+        routes.Map<EntityReliveInviteAcceptReq>(WorldCoreService.ReliveAccept, "worldCore", RouteAdmission.Role, worldCore.AcceptReviveAsync);
+        routes.Map(WorldCoreService.ReliveItem, "worldCore", RouteAdmission.Role, worldCore.ItemReviveAsync);
+        routes.Map<GuildVoiceTypeDownMessageReq>(WorldCoreService.TypeDown, "worldCore", RouteAdmission.Role, worldCore.TypeDownAsync);
+        routes.Map<FlySwitchReq>(WorldCoreService.FlySwitch, "worldCore", RouteAdmission.Role, worldCore.FlySwitchAsync);
+        routes.Map<FlyMoveReq>(WorldCoreService.FlyMove, "worldCore", RouteAdmission.Role, worldCore.FlyMoveAsync);
+        routes.Map<FreeFallJumpReq>(WorldCoreService.FreeFall, "worldCore", RouteAdmission.Role, worldCore.FreeFallAsync);
+        routes.Map<PlayerAssetReq>(MsgId.PlayerAsset, "worldCore", RouteAdmission.Role, worldCore.AssetsAsync);
+    }
+
+    private void MapDungeonsAndCombat(MessageRoutes routes)
+    {
+        routes.Map<EnterDungeonReq>(DungeonService.Enter, "territory", RouteAdmission.Default, async (session, dungeonRequest) =>
         {
-            await common.TransmitAsync(session, GMCommandTransmitReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(1034, "common", async (session, msgId, body) =>
-        {
-            await common.InspectAsync(session, InspectCommandReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(1027, "common", async (session, msgId, body) =>
-        {
-            await common.OnlineHeartAsync(session);
-        });
-        routes.Map(30310, "common", async (session, msgId, body) =>
-        {
-            await common.LegacyProcAsync(session, GMProcReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(32703, "interaction", async (session, msgId, body) =>
-        {
-            await interaction.UseActionAsync(session, UseInteractActionReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(32708, "interaction", async (session, msgId, body) =>
-        {
-            await interaction.ChangeSeatAsync(session, ChangeVehicleSeatReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(31074, "interaction", async (session, msgId, body) =>
-        {
-            await interaction.SyncVehicleAsync(session, SyncVehicleReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.PlayerDetail, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.DetailAsync(session, GetPlayerInSceneDetailReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.SceneQueue, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.QueueAsync(session, SceneQueuingReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.QueueCancel, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.CancelQueueAsync(session, SceneQueuingCancel.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.QueryNpc, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.QueryNpcAsync(session, QueryCurrentNpcReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.AoiUnview, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.UnviewAsync(session, SyncAoIUnviewReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.MonitorCustom, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.MonitorAsync(session, MonitorCustomDataReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.PerformanceWatch, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.WatchAsync(session, ScenePerformaceWatchReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.StuckEscape, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.EscapeAsync(session, StuckEscapeReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.RecoverLeave, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.RecoverAsync(session);
-        });
-        routes.Map(WorldCoreService.ReliveHelp, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.HelpAsync(session, EntityReliveHelpReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.ReliveAccept, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.AcceptReviveAsync(session, EntityReliveInviteAcceptReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.ReliveItem, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.ItemReviveAsync(session);
-        });
-        routes.Map(WorldCoreService.TypeDown, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.TypeDownAsync(session, GuildVoiceTypeDownMessageReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.FlySwitch, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.FlySwitchAsync(session, FlySwitchReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.FlyMove, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.FlyMoveAsync(session, FlyMoveReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(WorldCoreService.FreeFall, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.FreeFallAsync(session, FreeFallJumpReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(MsgId.PlayerAsset, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.AssetsAsync(session, PlayerAssetReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(DungeonService.Enter, "territory", async (session, msgId, body) =>
-        {
-            var dungeonRequest = EnterDungeonReq.Parser.ParseFrom(body.Span);
             if (await territory.EnterAsync(session, dungeonRequest) || await territory.SiegeEnterAsync(session, dungeonRequest)
                 || await league.TryEnterAsync(session, dungeonRequest)) return;
-            if (!await training.TryEnterAsync(session, dungeonRequest) && !await festival.TryEnterAsync(session, dungeonRequest) && !await timedBattles.TryEnterOnePieceAsync(session, dungeonRequest) && !await guildHome.TryEnterViaDungeonAsync(session, dungeonRequest)
+            if (!await training.TryEnterAsync(session, dungeonRequest) && !await festival.TryEnterAsync(session, dungeonRequest)
+                && !await timedBattles.TryEnterOnePieceAsync(session, dungeonRequest) && !await guildHome.TryEnterViaDungeonAsync(session, dungeonRequest)
                 && !await dracula.TryEnterAsync(session, dungeonRequest))
                 await dungeons.EnterAsync(session, dungeonRequest);
         });
-        routes.Map(DraculaWeddingService.Watch, "territory", async (session, msgId, body) =>
-        {
-            await dracula.WatchAsync(session, DungeonWatchChangeTargetReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(TowerService.LeaveDungeon, "territory", async (session, msgId, body) =>
+        routes.Map<DungeonWatchChangeTargetReq>(DraculaWeddingService.Watch, "territory", RouteAdmission.Role, dracula.WatchAsync);
+        routes.Map(TowerService.LeaveDungeon, "territory", RouteAdmission.Default, async session =>
         {
             if (await territory.LeaveAsync(session) || await league.LeaveAsync(session)) return;
-            if (session.TowerAttempt != null) await tower.LeaveAsync(session);
+            if (session.Instances.TowerAttempt != null) await tower.LeaveAsync(session);
             else await dungeons.LeaveAsync(session);
         });
-        routes.Map(ChangeViewCfg, "world", async (session, msgId, body) =>
+        routes.Map<ChangeViewCfgReq>(ChangeViewCfg, "world", RouteAdmission.Role, async (session, view) =>
         {
             // Graphics quality / visible-count settings: accepted as asked (the AOI keeps its own limits).
-            var view = ChangeViewCfgReq.Parser.ParseFrom(body.Span);
             await session.SendGameAsync(ChangeViewCfg, new ChangeViewCfgResp
             {
                 Result = 0, ViewMaxCount = view.ViewMaxCount, NameBoardMaxCount = view.NameBoardMaxCount, LodHighCount = view.LodHighCount,
@@ -174,70 +146,30 @@ public sealed class WorldMessages(Maps.World world, CombatService combat, SceneS
             await world.SetViewLimitAsync(session, view.ViewMaxCount);
             await worldCore.ViewAsync(session, view.NameBoardMaxCount);
         });
-        routes.Map(SyncMiniMapStatus, "worldCore", async (session, msgId, body) =>
-        {
-            await worldCore.MiniMapAsync(session, MiniMapStatus.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(SceneGetLineInfo, "scene", async (session, msgId, body) =>
-        {
-            await scene.LineInfoAsync(session, GetSceneLineInfoReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(MsgId.SwitchSceneLine, "scene", async (session, msgId, body) =>
-        {
-            await scene.SwitchLineAsync(session, SwitchSceneLineReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(MvpService.BriefInfo, "mvps", async (session, msgId, body) =>
-        {
-            await mvps.BriefAsync(session);
-        });
-        routes.Map(MvpService.AwardNum, "mvps", async (session, msgId, body) =>
-        {
-            await mvps.AwardNumAsync(session);
-        });
-        routes.Map(MvpService.ReportRank, "mvps", async (session, msgId, body) =>
-        {
-            await mvps.ReportAsync(session, MVPReportRankReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(MsgId.ChangeFace, "world", async (session, msgId, body) =>
+        routes.Map<MiniMapStatus>(SyncMiniMapStatus, "worldCore", RouteAdmission.Role, worldCore.MiniMapAsync);
+        routes.Map<GetSceneLineInfoReq>(SceneGetLineInfo, "scene", RouteAdmission.Role, scene.LineInfoAsync);
+        routes.Map<SwitchSceneLineReq>(MsgId.SwitchSceneLine, "scene", RouteAdmission.Role, scene.SwitchLineAsync);
+        routes.Map(MvpService.BriefInfo, "mvps", RouteAdmission.Economic, mvps.BriefAsync);
+        routes.Map(MvpService.AwardNum, "mvps", RouteAdmission.Economic, mvps.AwardNumAsync);
+        routes.Map<MVPReportRankReq>(MvpService.ReportRank, "mvps", RouteAdmission.Economic, mvps.ReportAsync);
+        routes.Map<ChangeFaceReq>(MsgId.ChangeFace, "world", RouteAdmission.Role, async (session, req) =>
         {
             if (session.Role != null)
             {
-                session.Face = ChangeFaceReq.Parser.ParseFrom(body.Span).Angle;
+                session.Face = req.Angle;
                 await world.TurnAsync(session, session.Face);
             }
         });
-        routes.Map(CombatService.LockEnemy, "combat", async (session, msgId, body) =>
-        {
-            combat.Lock(session, LockEnemyReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(CombatService.SkillInterrupt, "combat", async (session, msgId, body) =>
-        {
-            await combat.InterruptAsync(session, SkillInterruptReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(CombatService.BossAllSkillCds, "combat", async (session, msgId, body) =>
-        {
-            await combat.BossCooldownSnapshotAsync(session, BossAllSkillShowCdReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(CombatService.TrainingOperation, "combat", async (session, msgId, body) =>
-        {
-            await combat.TrainingOperationAsync(session, BattleTrainingGroundOpReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(CombatService.Relive, "territory", async (session, msgId, body) =>
-        {
-            if (await timedBattles.TryRefuseReliveAsync(session)) return; // Survivor Battle revives with 82661
-            if (await territory.ReviveAsync(session, EntityReliveReq.Parser.ParseFrom(body.Span), combat)) return;
-            if (await league.ReviveAsync(session)) return;
-            if (await casual.ReviveAsync(session, EntityReliveReq.Parser.ParseFrom(body.Span), combat)) return;
-            if (session.DungeonAttempt != null) await dungeons.ReviveAsync(session, EntityReliveReq.Parser.ParseFrom(body.Span));
-            else await combat.ReviveAsync(session, EntityReliveReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(SceneService.SceneTeleport, "scene", async (session, msgId, body) =>
-        {
-            await scene.SceneTeleportAsync(session, SceneTeleportReq.Parser.ParseFrom(body.Span));
-        });
-        routes.Map(SceneService.CustomJumpMap, "scene", async (session, msgId, body) =>
-        {
-            await scene.CustomJumpAsync(session, ClientCustomJumpMapReq.Parser.ParseFrom(body.Span));
-        });
+        routes.Map<LockEnemyReq>(CombatService.LockEnemy, "combat", RouteAdmission.Role, combat.Lock);
+        // Like 31102: InterruptAsync takes its own role admission after landing a shown hit outside it.
+        routes.Map<SkillInterruptReq>(CombatService.SkillInterrupt, "combat", RouteAdmission.Economic, combat.InterruptAsync);
+        routes.Map<BossAllSkillShowCdReq>(CombatService.BossAllSkillCds, "combat", RouteAdmission.Role, combat.BossCooldownSnapshotAsync);
+        routes.Map<BattleTrainingGroundOpReq>(CombatService.TrainingOperation, "combat", RouteAdmission.Role, combat.TrainingOperationAsync);
+        routes.Map<EntityReliveReq>(CombatService.Relive, "territory", RouteAdmission.Economic, ReliveAsync);
+        // Scene changes keep the realm only when they leave an instance (SceneLeaveAdmission).
+        routes.Map<SceneTeleportReq>(SceneService.SceneTeleport, "scene", RouteAdmission.Economic,
+            (session, req) => SceneLeaveAdmission.RunAsync(session, "dispatcher/30012", () => scene.SceneTeleportAsync(session, req)));
+        routes.Map<ClientCustomJumpMapReq>(SceneService.CustomJumpMap, "scene", RouteAdmission.Economic,
+            (session, req) => SceneLeaveAdmission.RunAsync(session, "dispatcher/30131", () => scene.CustomJumpAsync(session, req)));
     }
 }
