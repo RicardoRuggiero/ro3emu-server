@@ -30,3 +30,11 @@ tools/unluac-batch/*.class
 
 # Temporary solution of tools/AnalyzerBaseline
 /.analyzer-baseline.slnx
+
+#client
+/ROO_PC/
+
+#docs
+LISTA_CARTAS_SLOTS_FORMATADA.md
+LISTA_RO3EMU_comandos_npcs_ids_etc_.txt
+README_COMANDO.md
